@@ -1,0 +1,35 @@
+# CLAUDE.md — leaktrace v0.1
+
+`SPEC.md` is the canonical design and implementation contract. Read it before making changes. This file mirrors the project rules for Claude Code; if anything here conflicts with `SPEC.md`, follow `SPEC.md` and report the conflict. `AGENTS.md` carries the same rules for Freebuff and other agents.
+
+## Project
+
+leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool in Python 3.11+. It links `@trace_guard`, `.env` and Claude Code indexers, and Git/CI/log scanners through a zero-plaintext SQLite provenance memory in WAL mode.
+
+## Required rules
+
+- Never store or print raw secrets. SQLite, WAL/SHM files, logs, errors, CLI output, docs, and captured test output may contain only SHA-256 hashes, domain-separated SHA-256 n-gram hashes, and `first4****last4` previews (`****` if 8 characters or fewer).
+- Keep detection offline. Only call a loopback Ollama URL, and only after deterministic secrets are redacted. Never contact a remote host or require a live Ollama server in tests.
+- Use synthetic secrets only. Never let tests read the real `~/.claude`, real `.env` files, or real credentials. Use `tmp_path` and an isolated `HOME`.
+- Build Git subprocess arguments as lists. Never use `shell=True`. Never commit, push, or rewrite history unless asked. Destructive Git operations are forbidden in this workspace.
+- Do not add dependencies beyond `typer`, `rich`, `pydantic`, `httpx` (runtime) and `pytest`, `pytest-asyncio` (dev).
+- Do not add commands, flags, or providers outside `SPEC.md`. A contract change starts in `SPEC.md`, then update `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc`, plus `README.md` if user-facing.
+- Do not commit or modify `.git/` except through the hook installer or temporary test repositories. Do not edit `.freebuff/`.
+
+## Current state and approach
+
+- Step 1 created the spec and instruction files. The application code is still the existing uncommitted draft.
+- Complete and harden the draft; do not restart it. Existing modules: `config.py`, `models.py`, `detector.py`, `memory_store.py`, `semantic.py`, `errors.py`, and both indexers. Missing: `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, tests, `README.md`, `LICENSE`. The package does not import until `guard.py` exists.
+- Dependency order: `models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `git_scanner` → `cli`. Do not create circular imports.
+- Shared finding assembly, lineage and file-access attachment, semantic-to-finding conversion, and remediation belong in `forensics.py`. `cli.py` only renders findings.
+- Preserve the public API and exit codes in `SPEC.md`: `0` clean, `1` findings, `2` usage/config/runtime error. `--strict` only matters when Ollama is requested.
+
+## Commands
+
+- Python 3.11+ only. The system Python 3.9.6 is unsupported; use `uv`.
+- Set up: `uv sync --extra dev`
+- Focused check: `uv run pytest tests/test_memory_store.py -q`
+- Full check: `uv run pytest`
+- CLI check: `uv run leaktrace --help`
+
+Fix the cause of a failure. Never weaken or skip a test. Before finishing, report which checks ran, their results, and anything not checked.

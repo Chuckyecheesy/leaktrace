@@ -1,0 +1,766 @@
+# leaktrace v0.1 Specification
+
+**Status:** Frozen for v0.1 implementation · **Date:** 2026-12-26 · **License:** MIT
+**Canonical source:** this file. `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` point here.
+
+The interview was interrupted before the answers were recorded. The recommended choices from that interview are locked below as v0.1 defaults. Change a locked choice only by changing this file first (Section 15).
+
+---
+
+## 1. Purpose and scope
+
+leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool. It links three layers through one provenance memory:
+
+1. **Runtime guard (`leaktrace.guard`).** The `@trace_guard` decorator fingerprints secrets entering an AI call, records their source, and blocks secrets leaving the call.
+2. **Local indexers (`leaktrace.indexers`).** The `.env` indexer and the Claude Code session indexer record where a secret existed before it leaked.
+3. **Scanner and CLI (`leaktrace.cli`, `leaktrace.git_scanner`).** Commands scan staged Git changes, unpushed commits, CI ranges, and logs. Each finding is cross-checked against provenance memory and shown with a lineage trace.
+
+The default path is fully offline. The only optional network call goes to a local Ollama server on the loopback interface.
+
+**v0.1 non-goals:** hosted services, dashboards, automatic credential rotation, automatic Git history rewriting, provider SDK adapters, database encryption, key management, remote Ollama servers, and full-history scanning by default. leaktrace does not replace a complete secrets scanner or a secret manager.
+
+## 2. Locked v0.1 decisions
+
+| ID | Area | Locked contract |
+|---|---|---|
+| D-01 | Existing draft | Complete and harden the existing uncommitted draft. Audit every module against this spec. Do not restart from scratch. |
+| D-02 | Database location | Use `<config_dir>/.leaktrace/provenance.db` when a `.leaktrace.toml` exists. Without a config, use `<repo_root>/.leaktrace/provenance.db` when `.leaktrace/` exists there. Otherwise use `~/.leaktrace/provenance.db`. An explicit `memory.db_path` or `LEAKTRACE_DB_PATH` wins. |
+| D-03 | Hashing | Store spec-exact, unkeyed SHA-256 hashes and domain-separated SHA-256 n-gram hashes. Do not add keyed hashing in v0.1. Protect the DB with file permissions. |
+| D-04 | Guard API | `@trace_guard` is a generic decorator for sync and async functions, methods, and sync/async generators. It extracts text from strings and nested containers, including OpenAI/Anthropic-style message and tool-call shapes. It imports no provider SDK. |
+| D-05 | Inbound secrets | A secret entering a guarded call is fingerprinted and allowed. It is never blocked or redacted by default. |
+| D-06 | Outbound policy | Block every outbound deterministic finding, whether known or new. Attach provenance when a match exists. Semantic findings also block when the Ollama layer is enabled. |
+| D-07 | Streams | Buffer the whole stream by default, scan it, then emit or raise before the first chunk. Windowed streaming is opt-in through `stream_mode="window"` and has a documented holdback limit. |
+| D-08 | Git diff scope | `--staged`, `--unpushed`, and `--ci` scan added lines only. Removed lines and unchanged context do not trigger findings. `--log` scans whole logs. |
+| D-09 | Missing upstream | `--unpushed` scans commits reachable from `HEAD` that are not reachable from any remote-tracking ref. If no remote-tracking ref exists, scan all non-merge commits reachable from `HEAD` and print a warning. |
+| D-10 | Claude scope | Index Claude Code sessions related to the current workspace by default (`claude_scope = "repo"`). `claude_scope = "all"` indexes every supported transcript. |
+| D-11 | Claude file reads | Record sensitive file reads and writes from Claude tool calls as separate zero-plaintext access events. Link them to lineage; store no file contents. |
+| D-12 | Log inputs | `--log PATH` accepts one file or a directory, recursive. Directory scans skip symlinks, binaries, and oversized files with a warning. |
+| D-13 | Exit and failure policy | Exit `0` for clean, `1` for findings, and `2` for usage, configuration, or runtime errors. Without `--strict`, Ollama failure falls back to deterministic-only mode with a warning. With `--strict` and Ollama requested, failure exits `2`. |
+| D-14 | Ollama privacy | Allow loopback URLs only. Redact deterministic secrets before any text is sent to Ollama. Redact model explanations before display. |
+| D-15 | Coverage | Use the draft catalogue: OpenAI, Anthropic, AWS key ID and secret, GitHub classic and PAT, Stripe, Slack token and webhook, PEM/PGP private keys, JWT, generic assignments, entropy, Base64/hex, and URL inspection. Do not add more providers in v0.1. |
+| D-16 | Agent docs | `SPEC.md` is canonical. Ship `AGENTS.md` for Freebuff, `CLAUDE.md` for Claude Code, and `.cursor/rules/leaktrace.mdc` for Cursor. All three defer to this file. |
+
+Additional runtime decisions:
+
+- Python **3.11+**, packaged with **hatchling**, version **0.1.0**, MIT license.
+- Runtime dependencies are exactly `typer`, `rich`, `pydantic`, and `httpx`. Dev dependencies are `pytest` and `pytest-asyncio`. Use the standard library for SQLite, Git subprocesses, hashing, JSON, and parsing.
+- The console entry point is `leaktrace = leaktrace.cli:app`. `python -m leaktrace` must also work.
+- The system Python on this machine is 3.9.6 and is **not supported**. Use `uv` with a managed Python 3.11+ environment.
+- Commands in scope are `init`, `install-hooks`, and `scan`. Do not add other commands. No JSON output mode or extra flags beyond those named in this spec.
+
+## 3. Architecture and data flow
+
+```mermaid
+flowchart LR
+    ENV[".env* files"] --> EI["EnvIndexer"]
+    CC["~/.claude transcripts"] --> CI["ClaudeCodeIndexer"]
+    IN["Guarded inputs"] --> G["trace_guard"]
+    EI -->|"hashes + masks"| MEM[("Provenance Memory<br/>SQLite WAL")]
+    CI -->|"hashes + masks + access events"| MEM
+    G -->|"hashes + masks"| MEM
+    G --> OUD["Outbound check"]
+    DET["Detector<br/>deterministic"] --> OUD
+    MEM --> OUD
+    SC["Git / CI / log scanner"] --> DET
+    SC --> MEM
+    DET --> SEM["Ollama semantic layer<br/>optional, loopback only"]
+    OUD --> SEM
+    DET --> LIN["forensics.py<br/>Lineage + findings"]
+    SEM --> LIN
+    MEM --> LIN
+    LIN --> OUT["Rich panel / LeakBlockedError / exit code"]
+```
+
+**Data flow rules**
+
+- Indexers and the guard write only hashes, masked previews, and origin metadata to memory. Raw secret values stay in process memory only.
+- Detection is stateless. Lineage always comes from a provenance lookup after detection.
+- The guard scans inputs before calling the wrapped function. It scans outputs before returning them.
+- Scans run the `.env` and Claude indexers before detection, when enabled.
+- The semantic layer is optional and never changes deterministic results.
+
+**Module dependency order**
+
+`models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `git_scanner` → `cli`.
+
+Lower modules must not import higher modules. `models` imports no project module. `errors.LeakBlockedError` imports `ForensicFinding` from `models`. `forensics` owns shared finding assembly, lineage and file-access attachment, semantic-to-finding conversion, and remediation helpers. `guard` re-exports `LeakBlockedError` and `trace_guard`. `cli` is the only module that prints user-facing output or calls `sys.exit`/`typer.Exit`; it renders findings built below it and holds no detection, lineage, or remediation policy.
+
+## 4. Repository layout and module ownership
+
+```text
+leaktrace/
+├── pyproject.toml                    # exists; keep hatchling, deps, script entry point
+├── README.md                         # add: install, quick start, CLI, guard, limits, security
+├── LICENSE                           # add: MIT
+├── SPEC.md                           # this file; canonical contract
+├── AGENTS.md                         # Freebuff/Codex project instructions
+├── CLAUDE.md                         # Claude Code project instructions
+├── .cursor/rules/leaktrace.mdc       # Cursor always-apply rule
+├── .gitignore                        # exists; ignore .leaktrace/ state, not .leaktrace.toml
+├── src/leaktrace/
+│   ├── __init__.py                   # exists; public exports, __version__
+│   ├── __main__.py                   # exists; python -m leaktrace
+│   ├── cli.py                        # add: Typer app, Rich panels, init, hooks, scan
+│   ├── config.py                     # exists; extend settings and path resolution
+│   ├── detector.py                   # exists; audit and harden deterministic engine
+│   ├── errors.py                     # exists; add guard-safe error messages as needed
+│   ├── forensics.py                  # add: finding assembly, lineage, remediation
+│   ├── git_scanner.py               # add: Git/log scanning and unified-diff parsing
+│   ├── guard.py                      # add: TraceGuard, trace_guard
+│   ├── memory_store.py               # exists; add file-access events, permissions
+│   ├── models.py                     # exists; add file-access evidence model/fields
+│   ├── semantic.py                   # exists; add loopback policy and hardening
+│   ├── stream_buffer.py              # add: buffered and windowed stream control
+│   └── indexers/
+│       ├── __init__.py               # exists; exports
+│       ├── env_indexer.py            # exists; audit and align with spec
+│       └── claude_indexer.py         # exists; extend scope, file-access events, filters
+└── tests/
+    ├── conftest.py                   # synthetic fixtures, temp Git repos, no real HOME/network
+    ├── test_config.py
+    ├── test_detector.py
+    ├── test_memory_store.py
+    ├── test_semantic.py
+    ├── test_indexers.py
+    ├── test_forensics.py
+    ├── test_guard.py
+    ├── test_git_scanner.py
+    └── test_cli.py
+```
+
+**Current draft state (before Step 2):** the tree contains `pyproject.toml`, `.gitignore`, and the modules marked "exists". `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, `README.md`, `LICENSE`, and all tests are missing. `__init__.py` imports the missing `guard.py`; the package cannot import until Step 3 adds `guard.py`. `pyproject.toml` references a missing `README.md`. `DEFAULT_CONFIG_TEXT` in `config.py` lacks the new guard/indexer settings below.
+
+**Module ownership**
+
+| Module | Owns | Must not |
+|---|---|---|
+| `config.py` | TOML defaults, env overrides, project/workspace/DB/Claude path resolution | Read secrets or print output |
+| `models.py` | Pydantic models, masks, labels, enums | Store raw values in public models |
+| `memory_store.py` | Schema, WAL, hashing, TTL, exact/partial lookup, access events | Log or return raw secrets |
+| `detector.py` | Signatures, entropy, placeholders, decoders, URL inspection, dedupe, redaction | Do I/O, network, or provenance lookup |
+| `semantic.py` | Ollama HTTP client, loopback check, prompt, parser, fallback policy | Print output or store raw text |
+| `forensics.py` | Finding assembly, lineage and file-access attachment, semantic-to-finding conversion, remediation helper | Import `guard`, `git_scanner`, or `cli`; print output; write raw secrets |
+| `indexers/*` | Read local files, create provenance/access records | Store file contents or follow unsafe symlinks |
+| `stream_buffer.py` | Holdback, scanning boundary logic for streams | Import provider SDKs |
+| `guard.py` | Decoration, extraction, inbound/outbound policy | Print output or let raw values escape in errors |
+| `git_scanner.py` | Git commands, pure diff-parsing and log-enumeration helpers, semantic chunking | Use a shell, emit unsanitized output, or duplicate lineage/remediation logic |
+| `cli.py` | Argument validation, pipeline, Rich rendering, hooks, exit codes | Put policy logic in presentation code |
+
+## 5. Configuration contract
+
+`leaktrace init` writes this file as `.leaktrace.toml` at the current working directory:
+
+```toml
+[detection]
+entropy_threshold = 4.5
+entropy_min_length = 24
+generic_min_length = 8
+enable_decoders = true
+enable_url_inspector = true
+max_decode_depth = 3
+max_decodes = 64
+
+[memory]
+# db_path = ".leaktrace/provenance.db"   # empty or absent: auto-resolve below
+ttl_days = 30
+ngram_size = 8
+min_partial_ngram_hits = 2
+
+[ollama]
+enabled = false
+url = "http://localhost:11434"
+model = "qwen2.5-coder:3b"
+timeout_seconds = 20.0
+
+[indexers]
+env_enabled = true
+claude_enabled = true
+claude_scope = "repo"                     # "repo" or "all"
+# claude_dir = "~/.claude"
+
+[guard]
+block_outbound = true
+stream_mode = "buffer"                   # "buffer" or "window"
+holdback_chars = 256                     # 16..4096, used only in window mode
+
+[scanner]
+max_log_bytes = 52428800
+```
+
+**Validation.** Defaults apply when a key is absent. Unknown keys are ignored. Invalid types or ranges raise `ConfigError` and exit `2`. Bounds: `0 < entropy_threshold <= 8`; `entropy_min_length >= 16`; `generic_min_length >= 6`; `0 <= max_decode_depth <= 8`; `0 <= max_decodes <= 1000`; `ttl_days > 0`; `6 <= ngram_size <= 32`; `1 <= min_partial_ngram_hits <= 32`; `timeout_seconds > 0`; `16 <= holdback_chars <= 4096`; `max_log_bytes >= 1024`. `stream_mode` must be `buffer` or `window`; `claude_scope` must be `repo` or `all`. An explicitly empty `db_path` is treated as absent.
+
+**Single source of truth for defaults.** The Pydantic settings models in `config.py` define field names and default values. The TOML block above is the `init` template. A test must assert that parsing `DEFAULT_CONFIG_TEXT` yields a default `AppConfig()` and that every key in this section is present, so template, models, and this section cannot drift.
+
+**Loading and precedence (highest first).**
+
+1. `--ollama` or `--strict` CLI flags. `--ollama` enables Ollama for that run only. `--strict` does not enable Ollama by itself.
+2. Environment overrides: `LEAKTRACE_OLLAMA`, `LEAKTRACE_OLLAMA_URL`, `LEAKTRACE_OLLAMA_MODEL`, `LEAKTRACE_DB_PATH`, `LEAKTRACE_TTL_DAYS`, `LEAKTRACE_CLAUDE_DIR`, `LEAKTRACE_CLAUDE_SCOPE`. Boolean overrides accept `1`, `true`, `yes`, or `on` (case-insensitive) as true; other values are false. `LEAKTRACE_OLLAMA=false` can disable a config-enabled Ollama layer.
+3. The nearest `.leaktrace.toml`, found from the start directory upward. For CLI commands, the start directory is the current working directory. For `TraceGuard`, it is the explicit `root` argument, otherwise the current working directory at first call.
+4. Built-in defaults.
+
+**Path terms.**
+
+- `cwd`: the invocation directory (or the guard `root` override).
+- `config_dir`: the directory containing the nearest `.leaktrace.toml`, if one exists.
+- `repo_root`: the Git work-tree root for `cwd` (from `git rev-parse --show-toplevel`), if `cwd` is inside one.
+- `workspace_root`: `repo_root` when it exists; otherwise `config_dir` when it exists; otherwise `cwd`. `init` always uses `cwd` as its root. Indexers scan `workspace_root`; Git paths and relative source locations are shown relative to it.
+
+**Provenance DB resolution (D-02).**
+
+1. `memory.db_path` or `LEAKTRACE_DB_PATH`: expand `~`. Use an absolute path as given. Resolve a relative path against `config_dir` if a config exists, otherwise against `workspace_root`.
+2. A config exists: `<config_dir>/.leaktrace/provenance.db`.
+3. No config, but `<repo_root>/.leaktrace/` exists: `<repo_root>/.leaktrace/provenance.db`.
+4. Otherwise: `~/.leaktrace/provenance.db`.
+
+A `:memory:` path is accepted for tests and embedding. Missing parent directories for the DB are created with mode `0700` when leaktrace creates a state directory.
+
+**Claude directory.** `indexers.claude_dir` or `LEAKTRACE_CLAUDE_DIR`, with `~` expanded. Default: `~/.claude`. A missing directory is not an error.
+
+**Ollama request rule.** Enablement precedence is: (1) an explicit guard `ollama=True` or `ollama=False`; (2) `LEAKTRACE_OLLAMA` when set (`true`/`false`); (3) `[ollama].enabled`; (4) default false. Guard `ollama=None` defers to (2)-(4). For CLI scans, `--ollama` forces true; otherwise (2)-(4) apply. `--strict` and guard `strict=True` only change behavior when Ollama is requested. A non-loopback `ollama.url` raises `ConfigError` when Ollama is requested. Valid hosts are `localhost`, `127.0.0.1`, `::1`, or any IP address for which `ipaddress.ip_address(...).is_loopback` is true. HTTP and HTTPS are allowed. URL userinfo, query strings, and fragments are rejected. The HTTP client must ignore proxy environment variables (`trust_env=False`) and must not follow redirects.
+
+## 6. Zero-plaintext provenance memory
+
+### 6.1 Security invariants
+
+- Raw secret values, decoded forms of raw secrets, and unmasked substrings beyond the preview **must never** be written to SQLite, WAL or shared-memory sidecar files, log files, exception messages, CLI output, or captured test output.
+- SQL statements use bound parameters only. No raw value is ever formatted into SQL text.
+- Every value written to SQLite is one of: a SHA-256 hex digest, a masked preview, an enum/type, a path/location, a session key, a timestamp, or a tool name.
+- Logs and warnings name files, line numbers, error classes, and counts. They never include scanned content.
+- File-backed databases run in WAL mode. SQLite connections set `foreign_keys = ON`, `busy_timeout = 5000` ms (configurable in the constructor for tests), and `synchronous = NORMAL`. A new connection is opened per operation; an in-memory database reuses one protected connection. Thread access is guarded by a re-entrant lock.
+- The state directory and database are local artifacts. `.leaktrace/` is always Git-ignored; `.leaktrace.toml` is meant to be committed.
+
+### 6.2 Masking and hashing
+
+- `mask_secret(value)`: if `len(value) <= 8`, return `****`; otherwise return `value[:4] + "****" + value[-4:]`. Example shape: `sk-p****89aB`. This preview is the only intentional plaintext-derived data at rest.
+- `secret_sha256(value)`: lowercase hex SHA-256 of `value.encode("utf-8")` with no key or salt. This is the exact-match key.
+- `ngram_hashes(value, n)`: if `len(value) < n`, return `[]`. Otherwise hash every contiguous window `value[i:i+n]` as lowercase hex SHA-256 of `f"lt-ngram-v1:{n}:{window}".encode("utf-8")`. Deduplicate while preserving first-seen order. The domain prefix keeps n-gram digests distinct from exact digests. Schema version is `v1`.
+- `ngram_size` defaults to `8`. On a new database, the first opening client writes its size to `metadata`. Later clients use the stored value and ignore a different configured value, so all n-grams in one DB share one length.
+- Partial matching needs at least `ngram_size + min_partial_ngram_hits - 1` contiguous characters (defaults: 8 + 2 - 1 = 9).
+
+### 6.3 Schema
+
+The schema is created idempotently when `ProvenanceMemory` opens a database:
+
+```sql
+CREATE TABLE IF NOT EXISTS fingerprints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    secret_sha256 TEXT NOT NULL,
+    ngram_hashes TEXT NOT NULL,              -- JSON array of hex digests
+    masked_preview TEXT NOT NULL,
+    secret_type TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_location TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,                -- UTC ISO-8601
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    UNIQUE(secret_sha256, source_type, source_location, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_fingerprints_sha ON fingerprints(secret_sha256);
+CREATE INDEX IF NOT EXISTS idx_fingerprints_expires ON fingerprints(expires_at);
+
+CREATE TABLE IF NOT EXISTS ngram_index (
+    ngram_hash TEXT NOT NULL,
+    fingerprint_id INTEGER NOT NULL REFERENCES fingerprints(id) ON DELETE CASCADE,
+    PRIMARY KEY (ngram_hash, fingerprint_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ngram_hash ON ngram_index(ngram_hash);
+
+CREATE TABLE IF NOT EXISTS file_access_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path TEXT NOT NULL,                 -- workspace-relative or normalized absolute POSIX path
+    tool_name TEXT NOT NULL,                 -- Read, Write, Edit, MultiEdit, NotebookEdit
+    event_kind TEXT NOT NULL CHECK (event_kind IN ('read', 'write')),
+    session_id TEXT NOT NULL DEFAULT '',
+    source_location TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    UNIQUE(file_path, tool_name, event_kind, session_id, source_location)
+);
+CREATE INDEX IF NOT EXISTS idx_access_session ON file_access_events(session_id);
+CREATE INDEX IF NOT EXISTS idx_access_path ON file_access_events(file_path);
+CREATE INDEX IF NOT EXISTS idx_access_expires ON file_access_events(expires_at);
+
+CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+```
+
+`session_id` is stored as an empty string when absent and exposed as `None`. Timestamps are UTC ISO-8601 strings; comparisons use UTC. `file_access_events.created_at` is the first time the event was seen and is exposed as `occurred_at`.
+
+### 6.4 Writes, refresh, and expiry
+
+- `record(raw_value, secret_type, source_type, source_location, session_id=None, ttl_days=None)` requires a non-empty raw value. It computes hashes and preview, purges expired rows, then upserts on `(secret_sha256, source_type, source_location, session_id)`. On conflict it refreshes n-gram hashes, preview, type, `last_seen_at`, and `expires_at`; `created_at` is preserved. It returns a `ProvenanceEntry` containing no raw value.
+- `ttl_days` defaults to `[memory].ttl_days`. Non-positive TTLs are rejected. Expiry is `now + ttl_days`.
+- N-gram index rows are replaced for the fingerprint on each write. `fingerprint_id` links to the owning fingerprint.
+- `record_file_access(file_path, tool_name, event_kind, session_id, source_location, ttl_days=None)` upserts on the event unique key with the same TTL refresh rules. It accepts only `read` or `write` as `event_kind`.
+- Expired fingerprints and access events are excluded from every read. Writes and `purge_expired()` hard-delete expired rows and their n-gram rows. Expiry never exposes expired origins.
+- Idempotent re-indexing updates `last_seen_at` and TTL instead of creating duplicate origins for the same location.
+
+### 6.5 Exact and partial lookup
+
+- `lookup_exact_sha(sha)` and `lookup_exact(raw_value)` return all active entries with that SHA-256, ordered by `id` (oldest first). `origins_for_secret(raw_value)` converts them to `OriginTrace` objects. `include_expired=True` is for diagnostics and tests only.
+- `match_partial(text, min_hits=None, exclude_spans=())` finds substring leaks of indexed secrets:
+
+  1. Load active n-gram index rows joined to active fingerprints. Return `[]` when none exist or `len(text) < n`.
+  2. Hash every n-gram of `text` with the same domain formula and `n`. For each matching digest, record the text start index and owning fingerprint IDs.
+  3. For each secret SHA-256, sort matching start positions and keep runs where starts increase by exactly 1. A run with at least `min_hits` (default `[memory].min_partial_ngram_hits`) produces a candidate span `[run_start, run_last_start + n)`.
+  4. Discard spans overlapping `exclude_spans`. Suppress overlapping matches for the same SHA-256. Return `PartialProvenanceMatch` values sorted by `(start, end, secret_sha256)` with `ngram_hits`, `secret_sha256`, `secret_type`, `masked_preview`, and origin entries.
+
+- Partial matching is exact on n-gram hashes: a hash collision is treated as a match. Callers exclude spans already covered by exact deterministic candidates. With defaults, fewer than nine contiguous characters never match.
+- The database stores no plaintext n-grams, so substring lookup is only possible through this hash index.
+
+### 6.6 Linking file-access evidence
+
+- File-access events are metadata, not provenance fingerprints. They contain no file content and are never returned as findings by themselves.
+- Origin models include a `file_access: list[FileAccessEvidence]` list (default empty). Evidence fields: `file_path`, `tool_name`, `event_kind`, `session_id`, `source_location`, `occurred_at`. Display timestamps come from `created_at`; refresh updates `last_seen_at` but not `occurred_at`.
+- When assembling a finding, attach active events (up to the finding's TTL view) as follows, then deduplicate by event row ID:
+  - To a `CLAUDE_CODE` origin: events in the same `session_id` whose `file_path` equals the workspace file path of any `ENV_FILE` origin in the same finding, plus events with the same `source_location` as that origin.
+  - To an `ENV_FILE` origin: events whose `file_path` equals that origin's file path.
+- For `ENV_FILE` origin locations like `apps/api/.env:4`, the origin file path is the substring before the final `:<line>`. Matching is on normalized POSIX paths relative to `workspace_root` whenever the file is inside it.
+- A finding with no matching fingerprint origins gets no evidence. Access events never change `match_kind`.
+
+### 6.7 File permissions
+
+On POSIX systems, a leaktrace-created state directory (`.leaktrace/` or `~/.leaktrace/`) is mode `0700`. The DB file and existing `-wal`/`-shm` sidecars are set to `0600` after initialization and after each write, and best-effort after checkpoint. Permission changes on a user-supplied parent directory are not made. On platforms without POSIX permissions these calls are skipped. The database is not encrypted; see Section 12.
+
+## 7. Detection and semantic analysis
+
+### 7.1 Deterministic layer
+
+`Detector(settings)` is stateless and offline. `detect(text, include_entropy=True, include_decoders=True, include_url=True)` returns `list[SecretCandidate]`; `redact(text)` replaces every detected span with `candidate.masked_preview`. The target is under 50 ms for a typical prompt or log line on a normal developer machine. Decode and URL budgets must bound worst-case work.
+
+`SecretCandidate` fields: `secret_type`, `raw_value` (a `SecretStr` with `repr=False, exclude=True`), `start`, `end` (0-based half-open offsets in the input string), `confidence` (0.0–1.0), `detector`, `signature`, `encoding`, `context`. `raw` and `masked_preview` are properties. Repr, serialization, and JSON dumps must never include `raw_value`.
+
+**High-confidence signatures** (case-sensitive unless noted; token boundaries reject adjacent `[A-Za-z0-9_-]`):
+
+| Signature | `secret_type` | Match summary | Confidence |
+|---|---|---|---|
+| `anthropic_api_key` | `ANTHROPIC_API_KEY` | `sk-ant-`, optional `api\d{2}-`, then 20+ `[A-Za-z0-9_-]` | 0.99 |
+| `openai_api_key` | `OPENAI_API_KEY` | `sk-`, optional `proj-`, `svcacct-`, or `admin-`, then 20+ `[A-Za-z0-9_-]`; never `sk-ant-` | 0.99 |
+| `aws_access_key_id` | `AWS_ACCESS_KEY_ID` | `AKIA`, `ASIA`, `AGPA`, `AIDA`, `AROA`, `AIPA`, `ANPA`, `ANVA`, or `ASCA` + 16 uppercase alphanumerics | 0.98 |
+| `aws_secret_access_key` | `AWS_SECRET_ACCESS_KEY` | `aws_secret_access_key` assignment (case-insensitive) with a 40-character `[A-Za-z0-9/+=]` value | 0.98 |
+| `github_token` | `GITHUB_TOKEN` | `ghp_`, `gho_`, `ghu_`, `ghs_`, or `ghr_` + 36+ alphanumerics; or `github_pat_` + 20+ `[A-Za-z0-9_]` | 0.98 |
+| `stripe_api_key` | `STRIPE_API_KEY` | `sk_` or `rk_` + `live_` or `test_` + 16+ alphanumerics | 0.98 |
+| `slack_token` | `SLACK_TOKEN` | `xox[baprs]-` + 10+ `[A-Za-z0-9-]` | 0.97 |
+| `slack_webhook_url` | `SLACK_WEBHOOK_URL` | `https://hooks.slack.com/services/T<8+>/B<8+>/<16+>` | 0.96 |
+| `private_key_block`, `pgp_private_key_block` | `PRIVATE_KEY` | Complete PEM (`-----BEGIN ... PRIVATE KEY----- ... -----END ... PRIVATE KEY-----`) or PGP private-key block | 0.99 |
+| `private_key_header` | `PRIVATE_KEY` | A lone `-----BEGIN ... PRIVATE KEY-----` header when no complete block matched | 0.90 |
+| `jwt` | `JWT` | Three dot-separated base64url parts; first starts `eyJ`; first two parts 8+ chars; third part may be empty | 0.95 |
+| `generic_assignment` | `GENERIC_SECRET` | Case-insensitive key containing `password`, `passwd`, `pwd`, `client_secret`, `secret_key`, `api_key`, `access_token`, `auth_token`, `refresh_token`, `private_key`, `token`, or `secret`, then `:` or `=`, then quoted or bare value of at least `generic_min_length` characters | 0.88 |
+| `high_entropy_secret` | `HIGH_ENTROPY_SECRET` | Entropy candidate described below | 0.75 |
+
+The signature names above are the `signature` field values. `detector` is `regex` for signatures and generic assignments, `entropy` for entropy, `base64` or `hex` for the outermost decoder layer, and `url` for URL-inspected values.
+
+**Placeholders.** Reject generic, entropy, and URL candidates when the value is empty, a known literal (`changeme`, `password`, `secret`, `token`, `example`, `placeholder`, `redacted`, `dummy`, `test`, `sample`, `none`, `null`, `true`, `false`, `undefined`, and similar values), starts with a placeholder prefix (`your_`, `your-`, `example`, `changeme`, `change_me`, `change-me`, `placeholder`, `replace_me`, `replace-me`, `insert_`, `dummy`, `sample`, `redacted`, `os.`, `process.env`, `env.`, `getenv`, `getpass.`, `config.`, `settings.`, `secrets.`, `vault.`, `secretsmanager.`, `system.getenv`, `environment.`), contains a template marker (`<`, `>`, `${`, `{{`, `<%`, `%(`, `xxxx`, `****`), or consists only of `*`, `x`, `X`, `.`, `_`, or `-`. Literal matches are case-insensitive. Documented exact lists in `detector.py` are the baseline; add tests before expanding them.
+
+**Entropy.** Tokenize maximal runs of `[A-Za-z0-9+/_=-]` at least `entropy_min_length` characters long, not adjacent to the same character class. Compute Shannon entropy in bits per character. Flag a token when entropy is **strictly greater than** `entropy_threshold` (default 4.5), it has at least one letter and one digit, it is not a placeholder, it overlaps no existing candidate, it is not a standard UUID (`8-4-4-4-12` hex with hyphens), and it is not entirely hexadecimal. The hex-only filter removes Git SHAs and hex digests; all-hex raw secrets are still covered by signature or generic-assignment rules when applicable.
+
+**Decoders.** Find Base64 blobs (standard or URL-safe alphabet, 16+ characters, optional `=` padding) and hex blobs (even length, 16+ hex characters). Decode to UTF-8. Accept only decoded text that is at least 6 bytes, valid UTF-8, and printable (newline, carriage return, and tab allowed). A Base64 blob longer than 2,000,000 characters is ignored. Recursively scan decoded text with the same detector, including further decoders and URL inspection. Limits: depth `max_decode_depth` (default 3) and a shared budget of `max_decodes` attempts (default 64) per top-level `detect` call. A finding inside decoded data is reported once with the **outer** blob span, the decoded secret as `raw_value`, `encoding` as a chain such as `base64>hex`, and confidence `min(0.99, max(0.86, inner_confidence * 0.98))`. This makes hashes of decoded values match provenance records.
+
+**URL inspection.** Enabled by `enable_url_inspector`. Find `http://` and `https://` URLs, Markdown images `![alt](https://...)`, and HTML `<img src="https://...">`. Context is `markdown_image`, `html_image`, or `url`. Inspect every query parameter value and every non-empty path segment after percent-decoding; budget at most 500 inspected values per top-level `detect` call and respect `max_decode_depth` for recursion.
+
+- A query parameter whose decoded name matches `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `access_key`, `private_key`, `auth`, `credential`, `session`, `sig`, or `signature` (case-insensitive, optional `_`/`-`) and whose decoded value is at least `generic_min_length` and not a placeholder produces a `GENERIC_SECRET` candidate with `signature="sensitive_query_param"`, confidence 0.90, `detector="url"`, `encoding="url_query"`, and context set.
+- Every query/path value is recursively scanned for signatures, generic assignments, entropy, decoders, and nested URLs. Resulting candidates use the outer raw URL value span, the decoded secret as `raw_value`, `detector="url"`, an `encoding` ending in `url_query` or `url_path`, and the URL context. Recursive wrapping follows the decoder confidence rule.
+
+This catches Markdown-image exfiltration such as an image URL whose query or path carries a secret, whether the secret is a recognised provider key, a high-entropy token, or an encoded value.
+
+**Dedupe priority.** When spans overlap, keep the candidate with the highest priority; break ties by longest span, then highest confidence, then earliest start. Priority classes: decoded outer span 95; URL-wrapped recognised signature 88; regex signature 85; URL direct generic/sensitive parameter 70; entropy 50; generic assignment 40. Return accepted candidates sorted by `(start, end, secret_type)`. A signature beats a generic assignment covering the same value, and an encoded representation beats the plaintext match inside it.
+
+### 7.2 Optional Ollama semantic layer
+
+`OllamaSemanticAnalyzer(settings, transport=None, sanitizer=None, max_input_chars=12_000)` sends `POST {url}/api/generate` with JSON body containing `model`, `prompt`, `stream: false`, `format: "json"`, and `options: {"temperature": 0}`. It uses a short-lived `httpx.Client` with the configured timeout, loopback-validated URL, `trust_env=False`, and no redirect following. `transport` exists for tests. Tests must never require a real Ollama server.
+
+**Request construction and privacy (D-14).** Before building the prompt, call `sanitizer(text)`; production callers always pass `Detector.redact`. If text exceeds `max_input_chars`, the analyzer clips and appends `\n[TRUNCATED]` as a last-resort guard. Callers must first split large scan units into blocks of at most 12,000 characters at line boundaries where possible (hard split when a line is longer), so normal operation never drops a region. Destination line for a semantic finding is the first line of its block. The prompt declares the content untrusted, forbids following instructions in it, defines exactly three categories, and requires strict JSON: `{"findings":[{"category":"LEAKED_SYSTEM_PROMPT|CONFIDENTIAL_BUSINESS_LOGIC|PROMPT_INJECTION","confidence":0.0,"explanation":"short reason without quoting secrets"}]}`.
+
+**Parsing.** Read `response` from the Ollama JSON object. Strip one surrounding Markdown code fence if present. Accept a JSON object with a `findings` list (a missing `findings` key means an empty list; any other non-list value is malformed) or a bare JSON list. Each item is a dict. Normalise category aliases (`SYSTEM_PROMPT_LEAK` → `LEAKED_SYSTEM_PROMPT`, `BUSINESS_LOGIC_LEAK` or `PROPRIETARY_BUSINESS_LOGIC` → `CONFIDENTIAL_BUSINESS_LOGIC`, `INDIRECT_PROMPT_INJECTION` → `PROMPT_INJECTION`); ignore `NONE`, `SAFE`, `NULL`, empty, unknown, and non-string categories. Confidence is cast to float, defaults to 0.7 on failure, and is clamped to `[0.0, 1.0]`. Explanation is whitespace-collapsed, limited to 300 characters, passed through `sanitizer` again, and replaced with `Semantic risk detected by local Ollama classifier.` when empty. Malformed JSON, missing/non-string `response`, non-list `findings`, non-dict response body, HTTP errors, timeouts, and connection errors raise `SemanticUnavailableError` with a sanitized message of at most 200 characters. Never include the response body or scanned text in an error.
+
+**Fallback and strict policy.** `SemanticGuard(settings, use_ollama=False, strict=False, transport=None, sanitizer=None, analyzer=None)` wraps the analyzer:
+
+- Not requested: return `SemanticResult(status=SemanticStatus(requested=False), findings=[])` without network access.
+- Requested and successful: `SemanticStatus(requested=True, used=True, fallback=False, model=model)` plus findings.
+- Requested and unavailable, not strict: return `requested=True, used=False, fallback=True`, model, and a sanitized `error`; findings are `[]`. Cache the first unavailability on that `SemanticGuard` instance so later calls fall back immediately.
+- Requested and unavailable, strict: raise `SemanticUnavailableError`.
+- Requested with a non-loopback URL: raise `ConfigError` before any network attempt.
+
+Semantic categories are strings `LEAKED_SYSTEM_PROMPT`, `CONFIDENTIAL_BUSINESS_LOGIC`, and `PROMPT_INJECTION`. They are never written to provenance memory. In CLI reports each becomes a `ForensicFinding` with `detector="ollama"`, `confidence`, `secret_type` equal to the category, `masked_value="n/a (semantic)"`, `explanation` equal to the sanitized reason, `match_kind="semantic"`, empty `origins`, the destination of its scan block, and the normal remediation. In the guard, semantic blocking is described in Section 9.
+
+## 8. Local provenance indexers
+
+### 8.1 Common rules
+
+- Every CLI scan runs enabled indexers before detection, in this order: env, then Claude. This applies to staged, unpushed, CI, and log scans. `.env` indexing covers `workspace_root` even when the scan mode is `--log`.
+- `TraceGuard` lazily indexes `.env*` files once per guard binding when it first resolves its workspace and `indexers.env_enabled` is true. It never auto-indexes Claude transcripts. Embedding/tests may inject memory and set `env_enabled=false` to skip this.
+- Both indexers return `IndexStats(files_scanned, units_scanned, secrets_indexed, access_events_indexed, errors)`. `units_scanned` counts parsed transcript records or env lines; for env files it counts assignment-bearing lines. Add `access_events_indexed` to the existing model with default 0.
+- Errors for one unreadable, oversized, or malformed file are added to `stats.errors` with only the relative path or filename, reason, and error class. They never include scanned content. CLI prints them as warnings and continues scanning. A missing Claude directory is empty stats, not an error.
+- Indexers never follow symlinks: skip symlinked files and never descend through symlinked directories. Size and count limits below are mandatory.
+- Indexing is idempotent through the memory upsert keys. Indexers do not catch memory write failures silently.
+
+### 8.2 `.env` and config indexer
+
+`EnvIndexer(root, store, detector=None, ttl_days=None)` and `index_env_files(root, store, ...)` scan `workspace_root` (resolved).
+
+- **Files:** recursively find regular files named `.env` or starting with `.env.`. Skip templates with suffixes `.example`, `.sample`, `.template`, `.dist`, or `.defaults` (case-insensitive). Skip any path with a directory component in `.git`, `.leaktrace`, `.venv`, `venv`, `env`, `node_modules`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `dist`, `build`, or `site-packages`. Skip files larger than 2,000,000 bytes with an `errors` entry. Sort paths for deterministic ordering. `source_location` is `<workspace-relative POSIX path>:<1-based line>` (for example `.env:4` or `apps/api/.env:12`), with `source_type=ENV_FILE` and `session_id=None`.
+- **Parsing:** accept `KEY=value` and `export KEY=value` with optional whitespace. Double-quoted values support `\n`, `\r`, `\t`, `\"`, and `\\` escapes; single-quoted values are literal; unquoted values strip an inline comment introduced by whitespace plus `#`; an unterminated quote runs to end of line without the quote. Skip empty values and values shorter than 4 characters.
+- **Detection:** run the detector on each assignment line. Record each distinct candidate value once per line using its detected `secret_type`. Then, if the key matches a sensitive-key pattern and the parsed value is not a placeholder, is not all digits, and has at least 4 characters, record it if that SHA-256 was not already recorded for the line. Sensitive key words: `password`, `passwd`, `pwd`, `secret`, `token`, `api_key`/`api-key`/`apikey`, `access_key`, `private_key`, `credential`, `signing`, `webhook`, `dsn`, `database_url`, `db_url`, `connection_string`, `conn_str`. Inferred type is `PRIVATE_KEY` when the key contains both `PRIVATE` and `KEY`, otherwise `GENERIC_SECRET`.
+- Use the configured TTL. Do not index values from template files.
+
+### 8.3 Claude Code session indexer
+
+`ClaudeCodeIndexer(store, claude_dir=None, detector=None, ttl_days=None, scope="repo", workspace_root=None, max_file_bytes=10_000_000, max_files=2_000)` and `index_claude_sessions(...)` read local Claude Code transcripts. Extend the existing draft, which lacks scope filtering and file-access events.
+
+**Files and safety**
+
+- Root: `claude_dir` argument, else `indexers.claude_dir`, else `~/.claude`. Missing directory or permission-denied root returns empty stats with no exception.
+- Supported regular files, sorted by path: `*.jsonl` anywhere under the root, and `session*.json` or `transcript*.json`. Cap at `max_files` files and `max_file_bytes` per file. Skip symlinks and symlinked directories. Skip hidden files and basenames that start with `settings` or contain `credential` (case-insensitive), so settings and credential stores are never read even when a filename pattern matches.
+- Decode UTF-8 with replacement. A file over the size limit adds an errors entry and is skipped. OSError adds an errors entry naming only the file and class. One malformed record never aborts the file or scan.
+
+**Scope (`claude_scope`)**
+
+- `all`: index every supported transcript.
+- `repo` (default): only sessions related to `workspace_root` (`repo_root`, else `config_dir`, else `cwd`; guard passes its root). Extract location hints from records: `cwd` or `project` string values, resolved against nothing else when absolute; relative hints resolve against `workspace_root`. A path belongs to the workspace when it equals the workspace root or is inside it after normalization. For a per-session file (JSONL under a `projects/` subtree or a session JSON file), include the file when at least one record hint belongs to the workspace; exclude it when hints exist but none belong. If a session file has no hints, include it only when its project directory name can be mapped unambiguously to the workspace; otherwise exclude it. For shared history-style JSONL files that mix projects, filter per record: skip a record whose explicit location hint is outside the workspace, and include records inside. When a shared file has no hints at all in `repo` mode, exclude it. `all` mode skips none of these scope checks.
+- This filtering prevents unrelated local history from entering the repository's lineage. Excluded files are silent, not errors.
+
+**Transcript parsing**
+
+- JSONL: one JSON value per non-empty line. `turn` is the 1-based physical line number. If a line is invalid JSON, scan the stripped raw line as text for that turn. JSON session files: parse the document; use a top-level list, or the first list under `messages`, `events`, `turns`, `entries`, `items`, or `conversation`, else a single-element list of the object. `turn` is the 1-based element index. Invalid JSON JSON-files are scanned as one text unit at turn 1.
+- Session ID: first non-empty string `sessionId` or `session_id` in the record, sanitized to `[A-Za-z0-9_-]`, max 64 characters; fallback is the sanitized file stem; empty becomes `unknown`. `source_location = claude_session_<session_id>:turn_<turn>`, `source_type=CLAUDE_CODE`, and `session_id=<session_id>`.
+- Text extraction: recursively collect string values from each record at depth up to 12. Skip metadata keys: `sessionId`, `session_id`, `uuid`, `parentUuid`, `id`, `tool_use_id`, `timestamp`, `cwd`, `version`, `gitBranch`, `requestId`, `userType`, `type`, `role`, `model`, `stop_reason`, `stop_sequence`, `usage`, `isApiErrorMessage`, `isSidechain`, `slug`, `isMeta`, `isCompactSummary`. Do not skip content-bearing keys such as `message`, `content`, `text`, `input`, or tool results. Run the detector on the joined extracted text and record each distinct candidate for that record under the origin above.
+
+**File-access events (D-11)**
+
+- While walking parsed records, find every dict shaped like a tool call: `type == "tool_use"`, string `name`, and dict `input`. Recognise `Read` as kind `read`; `Write`, `Edit`, `MultiEdit`, and `NotebookEdit` as kind `write`. Path comes from `input["file_path"]`, or `input["notebook_path"]` for `NotebookEdit`. Ignore other tools. Resolve relative paths against the record's `cwd` if present, else `workspace_root`. Normalise with OS path rules, then represent as POSIX.
+- Only record **sensitive paths**:
+  - basename `.env` or `.env.*` that is not a template suffix listed in Section 8.2;
+  - basenames `.npmrc`, `.pypirc`, `.netrc`, `credentials`, `credentials.json`, `secrets.json`, `secrets.yaml`, `secrets.yml`, `id_rsa`, `id_ed25519`;
+  - any path ending in `/.aws/credentials`;
+  - suffixes `.pem`, `.key`, `.p12`, `.pfx`.
+- A sensitive path inside `workspace_root` is stored relative to it (`.env`, `config/prod.pem`). A sensitive path outside is stored as a normalized absolute POSIX path. Record `file_path`, `tool_name`, `event_kind`, `session_id`, `source_location` for the record's turn, and TTL. Do not store file contents. Do not record non-sensitive paths, even in `all` scope. File-access events never create findings by themselves.
+- The detector still indexes secret values that happen to appear in tool-call inputs, tool results, assistant text, or raw malformed lines, under the same origin keys. This is how a secret read or generated in a session becomes a `CLAUDE_CODE` fingerprint.
+
+## 9. Runtime guard and streaming
+
+### 9.1 Public API
+
+`leaktrace.guard` exports `TraceGuard`, `trace_guard`, and `LeakBlockedError` (defined in `errors.py` and re-exported from `leaktrace`).
+
+```python
+from collections.abc import AsyncIterator, Iterator
+from leaktrace import trace_guard, LeakBlockedError
+from leaktrace.models import SourceType
+
+@trace_guard
+def chat(messages: list[dict]) -> str:
+    ...
+
+@trace_guard(source_type=SourceType.RAG_DOC, session_id="rag-42")
+def answer(question: str, docs: list[str]) -> str:
+    ...
+
+@trace_guard
+def stream_tokens(prompt: str) -> Iterator[str]:
+    ...
+    yield ""
+
+@trace_guard(stream_mode="window", holdback_chars=256)
+async def token_stream(prompt: str) -> AsyncIterator[str]:
+    ...
+    yield ""
+```
+
+- `@trace_guard` works both bare and with keyword options. It wraps plain functions, coroutine functions, generator functions, and async generator functions, and works on methods. Preserve metadata with `functools.wraps`; keep each wrapper's kind (sync function, coroutine function, generator function, async generator function).
+- Decorator options and defaults: `source_type=SourceType.RUNTIME_INPUT` (only `RUNTIME_INPUT`, `RAG_DOC`, or `TOOL_CALL` allowed for guarded inputs), `session_id=None`, `ollama: bool | None = None` (`None` defers to env then config; `True` forces Ollama on; `False` forces it off even when config/env enables it), `strict=False`, `block_outbound: bool | None = None` (`None` uses `[guard].block_outbound`), `stream_mode: "buffer" | "window" | None = None`, `holdback_chars: int | None = None`, `root: str | Path | None = None`, plus optional injection points `config`, `memory`, `detector`, and `semantic` for embedding/tests. `TraceGuard` is the reusable class with the same options; `trace_guard` delegates to it. `session_id` is stripped; an empty string becomes `None`, and values over 128 characters raise `ValueError`. Invalid `source_type` or invalid stream settings raise `ValueError`/`ConfigError` before the wrapped function runs.
+- Resolution is lazy on first invocation and thread-safe. Resolve config from `root` or cwd, `workspace_root` and DB per Section 5, memory TTL/ngram settings, detector, and a `SemanticGuard` with `Detector.redact` as sanitizer. Reuse these for that binding. If `memory` is injected, the caller owns it. On first resolution, when `indexers.env_enabled` is true, run the env indexer once for that binding against the workspace root before the first input scan; indexer warnings are not fatal and must not leak raw values. Never auto-run Claude indexing from the guard.
+- `LeakBlockedError(findings, reason=None)` stores safe `ForensicFinding` objects and a reason. Its message lists secret type, masked value, destination file:line, and origin labels only (for example, `ENV_FILE .env:4`). It never includes raw values or full unredacted input. The guard and exception must stay safe when callers log `str(exc)` or `repr(exc)`. `SemanticUnavailableError` and `ConfigError` come from `errors.py`.
+
+### 9.2 Text extraction
+
+- Walk Python values recursively: strings are text; `dict` values are walked (string keys are never scanned as text); `list` and `tuple` items are walked. Skip scalars, `None`, bytes, sets, and arbitrary objects. Guard against reference cycles using visited container IDs and cap nesting at depth 32.
+- Paths identify each value for context and source locations: arguments start with `args[<i>]` or `kwargs["<name>"]` (use a bare name for simple keyword arguments when unambiguous), followed by `[<index>]` for sequences and `["<key>"]` for mappings. Return paths start with `return`. Stream output uses `stream`.
+- If a string starts with `{` or `[` and is valid JSON encoding an object or array (and is at most 2,000,000 characters), recursively walk its decoded values too and emit their strings with a JSON suffix in the path (for example `args[0]["tool"]["arguments"]<json>["api_key"]`). Always scan the original string as well. This catches JSON-encoded tool-call arguments and escaped quotes.
+- Iterate fields in deterministic order: arguments in positional then keyword order (or sorted keyword names), mapping entries in insertion order, JSON-decoded fields after their parent string. Do not scan returned container keys.
+
+### 9.3 Inbound flow
+
+Before calling the wrapped function:
+
+1. Extract argument strings. For each field, run the deterministic detector. For every accepted candidate, record provenance with `source_type` equal to the decorator's `source_type`, `source_location = guard:<stable-function-name>:<path>`, and the call's `session_id`. Deduplicate repeated candidates within one field by `(secret_sha256, source_type, source_location, session_id)`. Do not block, reject, or redact inbound secrets (D-05). Keep raw values only in memory.
+2. If Ollama is requested, run the semantic analyzer on each inbound field, split into blocks of at most 12,000 characters at line boundaries when needed. Only a `PROMPT_INJECTION` result blocks inbound. If one or more are found, raise `LeakBlockedError` with findings at the guarded function's destination, `context = "input:<path>"`, `secret_type = "PROMPT_INJECTION"`, `masked_value = "n/a (semantic)"`, `match_kind = "semantic"`, the sanitized explanation, and empty origins. Other inbound semantic categories are ignored; they describe content, not exfiltration. If Ollama is requested and strict and unavailable, raise `SemanticUnavailableError` before calling the wrapped function. In non-strict fallback the function still runs. If Ollama is not requested, make no semantic call. This inbound prompt-injection block is an opt-in extension that runs only when Ollama is requested; deterministic inbound policy remains D-05.
+3. Call the wrapped function only after inbound checks complete.
+
+Stable function name: `<module>.<qualname>` using the wrapped function's `__module__` and `__qualname__`. Example origin location: `guard:app.chat:args[0][1]["content"]`.
+
+### 9.4 Outbound flow
+
+After the wrapped function produces a result (or a stream ends as described below), before returning or yielding it:
+
+- If effective `block_outbound` is false, skip outbound detection and semantic checks and return the original result unchanged. Inbound fingerprinting and inbound prompt-injection blocking still run. This is a deliberate escape hatch; never make it the default.
+- Otherwise extract output strings. For unary functions, scan each field with the `forensics.py` finding-assembly and lineage rules in Section 10.2 (remediation uses mode `guard`). Destination fields: `destination_file` is the wrapped function's source file relative to `workspace_root` when inside it, else an absolute POSIX path, else `guard:<module>.<qualname>` if inspection fails; `destination_line = co_firstlineno`; `destination_column = 1`; `context = "output:<path>"` (or `output:stream` for streams). Every deterministic finding, known or unmatched, and every semantic finding blocks. For streams, `<path>` is `stream`; for chunked window scans, destination stays the function destination.
+- If deterministic findings exist, raise `LeakBlockedError(findings, reason="Outbound leak blocked")` without needing a semantic call. If none exist and Ollama is requested, analyze each output field in blocks (split as in Section 9.3), and add semantic findings. If semantic findings exist, raise `LeakBlockedError`. If no semantic findings exist, return the original result (or emit the stream). If Ollama is requested, strict, and unavailable at this point, raise `SemanticUnavailableError` before returning any output. In non-strict mode, continue with no semantic findings.
+- When findings exist, include a `reason` that describes the block without raw data (for inbound prompt injection: `Inbound prompt injection blocked`; for outbound secrets: `Outbound leak blocked`). A deterministic block for a streamed result must happen before any chunk is emitted in buffer mode.
+- Return values are not modified. Callers get either the original object (or original chunk boundaries) or an exception.
+
+### 9.5 Streaming contract (`stream_buffer.py`)
+
+`stream_buffer.py` owns chunk buffering and holdback logic; `guard.py` wires it to extraction and the outbound pipeline. Only `str` chunks are accepted. A non-`str` chunk raises `TypeError` naming the chunk type only (never its value or contents). Generator exceptions propagate unchanged; no outbound scan runs for an incomplete failed stream.
+
+**Buffer mode (default, `stream_mode="buffer"`)**
+
+1. Consume the entire sync or async generator, storing chunks in memory and accumulating their text. Emit nothing yet.
+2. When the generator finishes, run the outbound pipeline once on the full accumulated text.
+3. If any finding or strict semantic failure occurs, raise it **before the first yield**. Otherwise yield the original chunks in their original order and boundaries (empty stream yields nothing).
+
+This gives the strongest guarantee: no outbound chunk is released before the complete output has been checked. Split secrets cannot slip through because the whole text is joined before scanning.
+
+**Window mode (`stream_mode="window"`, opt-in)**
+
+1. Maintain `pending`, initially empty. On each chunk, append it to `pending`.
+2. Run the outbound pipeline on all of `pending` **before releasing anything**. If it raises, stop and emit nothing further. (With Ollama enabled, this means semantic analysis runs on the pending block before each release; it can be slower and call Ollama more than once.)
+3. If clean, compute `safe_len = max(0, len(pending) - holdback_chars)`, yield `pending[:safe_len]`, and keep `pending[safe_len:]`.
+4. On generator completion, run the outbound pipeline on the remaining `pending`. If clean, yield all of it.
+
+`holdback_chars` defaults to 256 and must be in `16..4096`. The held tail is re-scanned with each new chunk, so a secret that crosses a chunk boundary is caught when its full match fits inside the holdback window, including partial n-gram matches. **Known limitation:** if a secret is longer than `holdback_chars` and its start is released before its end arrives, a prefix can leave before detection. Buffer mode has no such limit. Document this in README and docstrings; do not describe window mode as equivalent to buffer mode.
+
+When effective `block_outbound` is false, both modes simply yield original chunks as they arrive with no buffering. Inbound checks still run first.
+
+## 10. Git, CI, and log scanning
+
+### 10.1 Git invocation and shared rules
+
+`git_scanner.py` exposes:
+
+- `scan_staged(repo_root, detector, memory, *, config=None, semantic=None) -> ScanReport`
+- `scan_unpushed(repo_root, detector, memory, *, config=None, semantic=None) -> ScanReport`
+- `scan_ci_range(repo_root, base, head, detector, memory, *, config=None, semantic=None) -> ScanReport`
+- `scan_logs(path, workspace_root, detector, memory, *, config=None, semantic=None) -> ScanReport`
+
+Exact helper names may vary, but these four top-level operations are the testable contract. Scanner functions perform detection, lineage lookup, optional semantic analysis, and finding assembly. They do **not** run the indexers; `cli.py` runs enabled indexers before calling them. Tests that call scanner functions directly must seed memory explicitly or accept unmatched findings.
+
+- Run every Git command as an argument list with `cwd=repo_root`, `shell=False`, `git --no-pager -c core.quotePath=false ...`, and an environment that sets `LC_ALL=C` and `GIT_TERMINAL_PROMPT=0`. Capture bytes and decode with UTF-8 replacement. Do not include arbitrary file contents in error messages. A failed Git command raises `ScannerError` with the operation and a short exit status/stderr summary (never diff content or environment secrets).
+- Resolve the repository root with `git rev-parse --show-toplevel`. Git scan modes require a work tree; `--log` does not. Git object IDs accepted from commands must match `^[0-9a-f]{40,64}$` before reuse in later argument lists.
+- Every diff command uses `--unified=0 --no-color --no-ext-diff --no-textconv --find-renames` and fixed prefixes `--src-prefix=a/ --dst-prefix=b/`. Only added lines are scanned (D-08). Removed lines and unchanged context never create findings.
+- All destination paths from Git are POSIX paths relative to `repo_root`. Source files and logs never appear raw in warnings. Finding `commit` is the full lowercase commit SHA for unpushed and CI findings, and `None` for staged findings.
+- `blocks_scanned` counts scan units: diff hunks for Git modes, physical lines for log files. `commits_scanned` is the number of processed non-merge commits for unpushed, the commit count in `merge_base..head` for CI, and 0 for staged/log. `files_scanned` is the number of distinct destination paths with added-line hunks for Git modes, or files actually read for log mode. Counts are informational. Keep pure helpers separate from subprocess calls: unified-diff parsing, log file enumeration/classification, and line-aligned semantic chunking must be callable without a Git repository. Unit tests in `test_git_scanner.py` cover these helpers directly, and end-to-end tests cover real repositories.
+
+### 10.2 Finding assembly and lineage
+
+`forensics.py` owns this procedure, the lineage and file-access attachment, semantic-to-finding conversion, and the remediation helper. It is shared by the guard (per extracted field) and scanners (per scan unit). `cli.py` only renders the findings. A scan unit is a single field, a line, or a hunk's added-line text with a line-offset map.
+
+1. Run `detector.detect(unit_text)` to get deterministic candidates.
+2. For each candidate, compute `secret_sha256(candidate.raw)` and call `memory.lookup_exact_sha(sha)` for active entries. If entries exist, emit a finding with `match_kind="exact"`, the candidate's `secret_type`, `masked_value` equal to the candidate's masked preview (identical to the entries' mask for the same raw value), the candidate's detector/confidence, and origins from all active entries (oldest first). If none exist, emit `match_kind="unmatched"` with empty origins and the candidate's type, mask, detector, and confidence.
+3. Record the spans of all deterministic candidates (exact and unmatched). Call `memory.match_partial(unit_text, exclude_spans=<candidate spans>)`. For each returned partial match, emit a finding with `match_kind="partial"`, `detector="memory"`, `signature=None`, `confidence=0.70`, `secret_type` and `masked_value` from the oldest matching provenance entry, and all active origins for that `secret_sha256`. Partial match spans cannot overlap deterministic candidates. If two partial matches overlap, keep the one with more `ngram_hits`, then the longer span, then the earliest start.
+4. Convert raw text offsets to 1-based `(line, column)`: for a line unit, line is the unit's line number and column is `offset + 1`; for hunk added-line text, use the hunk's first added new-file line and the cumulative line-start offsets in the joined added text. Multi-line candidates report their start line and column.
+5. Finding fields: `secret_type`, `masked_value`, `detector`, `confidence`, `destination_file`, `destination_line`, `destination_column`, `match_kind`, `origins`, `remediation`, `explanation=None` (except semantic findings), `commit`, and `context`. `context` may carry `markdown_image`, `html_image`, or URL encoding details from a candidate; otherwise it is `None` for scans. Guard findings use the contexts defined in Section 9. `remediation` is always populated by the helper in Section 11.5; guard findings use mode `guard`.
+6. For each origin, attach `file_access` evidence using Section 6.6 and sort origins oldest first. Deduplicate origins by `(source_type, source_location, session_id)`. Partial findings have no detector-specific candidate, so no extra signature/encoding data is required in the public finding model.
+7. Semantic findings (Section 7.2) are appended separately. They never get origins or a `masked_value` derived from scanned text.
+
+Final report ordering is stable sort by `(destination_file, destination_line, destination_column, commit or "", secret_type, match_kind)`. Findings from different commits at the same path/line remain separate. Remediation strings are generated by the shared helper in Section 11.5.
+
+### 10.3 Unified diff parsing
+
+`git_scanner.py` parses Git's zero-context unified diff output into scan units. It must handle multiple files, multiple hunks per file, renames, newly added files, deleted files, binary notices, and `\ No newline at end of file`.
+
+- A file section starts at `diff --git`. The destination path comes from the `+++ ` header: strip the `b/` prefix, strip one trailing tab if present, decode Git C-style quoting if the value is quoted, and ignore a `/dev/null` destination (deleted file, no added lines).
+- Hunk headers match `@@ -<old>[,<count>] +<new>[,<count>] @@` optionally followed by a function-context suffix. The new-file start line is `<new>`; with `--unified=0`, added lines in a hunk are consecutive in the new file.
+- File headers (`diff --git`, `--- `, `+++ `, mode/index lines, rename lines, binary notices) are recognized only outside a hunk body. A hunk begins at its `@@` header and is consumed until the next `@@` or `diff --git` header (hunk counts, when present, may also bound it), so an added line whose content starts with `++` is never mistaken for a `+++ ` file header.
+- Inside a hunk body, every line starting with `+` is added content, even if the rest begins with `++`. Strip exactly one leading `+` and keep the rest. A line starting with `-` does not advance the new-file line counter. A line starting with a space advances the counter and ends the current added run (defensive; `--unified=0` emits no context lines). A `\ No newline at end of file` line is ignored.
+- Each contiguous run of added lines becomes one scan unit: `destination_file`, `first_added_line`, and `added_text = "\n".join(lines)`. Hunks with no added lines are skipped. Store cumulative line-start offsets so Section 10.2 can map a multi-line candidate to a line and column. Binary sections produce no units.
+
+### 10.4 Scan modes
+
+**`--staged` (pre-commit)**
+
+- Work tree required. Run `git diff --cached` with the flags in Section 10.1. It must work on an unborn branch with no commits. Parse added-line units and assemble findings with `commit=None`. `commits_scanned=0`. The secret is detected in the index version of the file.
+
+**`--unpushed` (pre-push, D-09)**
+
+- Work tree required. Resolve `HEAD`. If `HEAD` does not exist, return an empty report with a warning `No commits to scan` (exit 0).
+- List remote-tracking refs with `git for-each-ref --format=%(refname) refs/remotes`. If at least one exists, select commits with `git rev-list --reverse --topo-order --no-merges HEAD --not <ref...>` (refs are passed only after validation as safe refnames from Git). If none exist, select `git rev-list --reverse --topo-order --no-merges HEAD` and add warning `No remote-tracking branch; scanning all reachable non-merge commits`.
+- For each selected commit SHA, find its first parent with `git rev-list --parents -n 1 <sha>`. For a root commit use `git hash-object -t tree /dev/null` as the empty-tree object. Run `git diff` between parent and commit with the Section 10.1 flags, parse added-line hunks, and assemble findings with `commit=<sha>`. A secret added in one unpushed commit stays reported even if a later commit deletes it. Merge commits are skipped in v0.1 (`--no-merges`).
+- Secrets already present before the first selected commit are not selected by the diff and are not reported by this mode. Repeated added occurrences across commits are kept as separate findings with different commit SHAs.
+
+**`--ci --range <base>..<head>` (D-08, D-09)**
+
+- Work tree required. Range syntax is exactly two non-empty refs separated by one `..`. Reject `...`, empty sides, extra whitespace, and refs starting with `-`. Resolve both sides to commit SHAs with `git rev-parse --verify <ref>^{commit}`. Invalid refs raise `ScannerError` (exit 2).
+- Compute `merge_base` with `git merge-base <base_sha> <head_sha>`. If Git reports no merge base, raise `ScannerError` (exit 2). Count commits with `git rev-list --count <merge_base>..<head_sha>` for `commits_scanned`.
+- Scan the net PR diff with `git diff <merge_base> <head_sha>` using the Section 10.1 flags. Destination files and lines are from the `<head>` tree. Assemble findings with `commit=<head_sha>`. This catches conflict resolutions and other changes introduced by merge commits without flagging unchanged base content. A secret added and then removed inside the range is not in the net diff and is not reported by CI mode; unpushed mode reports such transient commits.
+
+**`--log PATH` (D-12)**
+
+- `PATH` must exist. Resolve and stat it. Missing path raises `ScannerError` (exit 2). A top-level symlink passed explicitly is followed to its target; a directory target is walked without following symlinks inside it.
+- Single file: it must be a regular file, readable, at most `scanner.max_log_bytes`, and text-like; otherwise raise `ScannerError` (exit 2). This fail-closed rule prevents an explicit oversized, special, binary, or unreadable input from looking clean. Read bytes and check binary: if the first 8,192 bytes contain a NUL byte, raise `ScannerError` naming the display path and `binary file`. Decode UTF-8 with replacement.
+- Directory: walk recursively with symlink following disabled, sorting directory names and file names for deterministic order. Skip directories named `.git` and `.leaktrace`. For each non-symlink regular file: unreadable files raise `ScannerError` (fail closed); symlinked files and directories, binary files (NUL in first 8,192 bytes), and files larger than `scanner.max_log_bytes` are skipped and each adds one warning naming the display path and reason. An empty directory adds warning `No log files found` and is clean. Other special files are skipped with a warning.
+- `destination_file` is the path relative to `workspace_root` when the file is inside it, otherwise an absolute POSIX path. Scan each physical line as a unit with `destination_line = 1-based line number`; a line's trailing `\r` is not part of the scanned text. `files_scanned` counts files read; `blocks_scanned` counts lines; `commits_scanned=0`. Indexers still run against `workspace_root` before the scan.
+
+### 10.5 Semantic pass in scanners
+
+When a `SemanticGuard` with Ollama requested is passed, each scan unit's text is split into line-aligned blocks of at most 12,000 characters (hard split only when a single line is longer) and each block is analyzed. Semantic findings point to the unit's destination file, the first line of the block (for diff units, mapped through the hunk's line offsets), column 1, with `commit` preserved. Deterministic findings are computed for the whole unit independently. The report carries the last `SemanticStatus`; if any call falls back, add one warning `Ollama unavailable; deterministic scan only: <sanitized error>`. In strict mode the first `SemanticUnavailableError` aborts the scan and reaches the CLI. If Ollama is not requested, make no semantic calls and return `SemanticStatus(requested=False)`.
+
+## 11. CLI and forensic output
+
+### 11.1 Commands and options
+
+`leaktrace` is a Typer application (`leaktrace.cli:app`) with exactly three commands:
+
+```text
+leaktrace init
+leaktrace install-hooks
+leaktrace scan --staged      [--ollama] [--strict]
+leaktrace scan --unpushed    [--ollama] [--strict]
+leaktrace scan --ci --range BASE..HEAD [--ollama] [--strict]
+leaktrace scan --log PATH    [--ollama] [--strict]
+```
+
+- `scan` requires **exactly one** of `--staged`, `--unpushed`, `--ci`, or `--log PATH`. None or more than one is a usage error (exit 2). `--range` is required with `--ci` and rejected with every other mode. `--ollama` enables Ollama for this run. `--strict` only matters when Ollama is requested by `--ollama`, config, or environment.
+- `python -m leaktrace` invokes the same app. Running with no command follows Typer help behavior; unknown commands/options and missing option values are usage errors with exit 2.
+- `scan` never prompts. It must be safe in Git hooks and CI, with no TTY and no color support. Rich output must still be readable as plain text. Honor `NO_COLOR` (Rich does this by default).
+- Findings go to stdout. Warnings and errors go to stderr. A clean scan prints a short clean summary to stdout. Do not print an empty incident panel.
+
+### 11.2 `leaktrace init`
+
+Operates on the current working directory. It does not require Git.
+
+1. If `.leaktrace.toml` is absent, write `DEFAULT_CONFIG_TEXT` from `config.py` (exactly the Section 5 settings and comments). If it exists, leave it untouched. Never overwrite user configuration.
+2. Ensure `.leaktrace/` exists as a directory with mode `0700` on POSIX. If a non-directory occupies that path, raise `ConfigError` (exit 2).
+3. Resolve the DB path from the effective configuration and environment per Section 5, then initialize that DB through `ProvenanceMemory` (WAL for the file database, 0600 on POSIX). With a new default config this is `.leaktrace/provenance.db`; an existing config's `memory.db_path` or `LEAKTRACE_DB_PATH` is respected, even outside `.leaktrace/`. Step 2 still creates the local `.leaktrace/` directory.
+4. Ensure `.gitignore` exists and contains `.leaktrace/`. If a line equal to `.leaktrace/`, `.leaktrace`, `/.leaktrace/`, or `/.leaktrace` is already present after trimming whitespace, do nothing. Otherwise append `.leaktrace/` on its own line, adding a separating newline first when the existing file is non-empty and lacks a trailing newline. Create `.gitignore` when absent. Never add `.leaktrace.toml` to `.gitignore`.
+5. Print a short summary of what exists or was created and exit 0. Running `init` again is idempotent and makes no duplicates. Write failures raise `ConfigError`/`LeakTraceError` and exit 2; some earlier steps may already have completed.
+
+### 11.3 `leaktrace install-hooks`
+
+Installs executable POSIX shell hooks for the current Git work tree. Guarantees:
+
+- Resolve `repo_root` with `git rev-parse --show-toplevel`. Resolve the hooks directory with `git rev-parse --git-path hooks`, resolving a relative result against `repo_root`. This respects worktrees and `core.hooksPath`; by default it is `.git/hooks`. Not being in a Git work tree is a `ScannerError` (exit 2).
+- Hook files are named `pre-commit` and `pre-push`. Their exact content is:
+
+```sh
+#!/bin/sh
+# leaktrace-managed: v0.1
+exec leaktrace scan --staged
+```
+
+```sh
+#!/bin/sh
+# leaktrace-managed: v0.1
+exec leaktrace scan --unpushed
+```
+
+- Preflight both targets before writing either. If either target exists and is not a regular file containing the marker line `# leaktrace-managed: v0.1`, refuse with a clear error and exit 2 without changing either hook. This protects unmanaged user hooks. A target already managed by leaktrace is replaced idempotently.
+- Create the hooks directory if absent. Write atomically through a temporary file in the same directory, replace the target, and chmod `0755`. Do not print hook contents containing secrets (the content is static).
+- Report both installed paths. If `shutil.which("leaktrace")` returns `None`, print a warning to stderr that the hooks need `leaktrace` on `PATH` (for example after activating the project virtual environment). Installation still succeeds. The hook is fail-closed if the executable is missing.
+- Do not run `init` implicitly. Hooks work in initialized and uninitialized repos; an uninitialized repo uses the DB resolution rules in Section 5.
+
+### 11.4 `leaktrace scan` pipeline and exit codes
+
+1. Validate option combinations before touching disk or Git. Load config from cwd (nearest `.leaktrace.toml`) with environment overrides and CLI flags. Resolve `workspace_root`, `repo_root` if available, DB path, and the mode's target (repo root for Git modes; log path otherwise).
+2. Open `ProvenanceMemory`. Run `EnvIndexer` when `indexers.env_enabled`, then `ClaudeCodeIndexer` when `indexers.claude_enabled`, using `workspace_root`, `indexers.claude_scope`, and the configured Claude dir. Print each stats error as a warning. Missing Claude directory is silent. An indexer memory failure is an operational error (exit 2); per-file indexer errors are warnings.
+3. Build `Detector` and, when Ollama is requested (`--ollama` or config/env enabled), `SemanticGuard(use_ollama=True, strict=strict, sanitizer=detector.redact)`. When not requested, pass a disabled guard or `None`; no network access occurs.
+4. Run the selected scanner operation. It returns a `ScanReport` including findings (with `remediation` already filled by `forensics.py` per Section 11.5), counts, warnings, and `semantic` status. For reports where Ollama was requested, replace the report's semantic status with the guard's final status (requested/used/fallback/model/error) and add one fallback warning when applicable.
+5. Sort findings as in Section 10.2. Print warnings to stderr first. If findings exist, render the incident panels to stdout and exit **1**. Otherwise print a clean summary and exit **0**.
+
+**Exit codes and precedence**
+
+| Code | Meaning |
+|---|---|
+| `0` | Scan completed; no findings. Warnings (skipped binary/symlink/oversized directory logs, missing Claude directory, fallback Ollama mode) do not change this. |
+| `1` | Scan completed; one or more deterministic, partial, exact, or semantic findings. |
+| `2` | Usage error, invalid option combination or range, `ConfigError`, not a Git repository where required, missing/unreadable/oversized explicit log file, Git command failure, memory failure, or strict Ollama failure. No clean claim is made. |
+
+- Strict semantic failure aborts the scan and exits 2 even if deterministic findings were already collected. Print a safe error to stderr; do not print a partial panel, because the scan did not complete.
+- `LeakTraceError` subclasses are caught at the CLI boundary, printed to stderr as `<ClassName>: <sanitized message>`, and converted to exit 2. Any unexpected exception is caught at the CLI boundary and printed as `Unexpected internal error (<ClassName>). Details were hidden to protect secrets.` with exit 2. Never enable Rich tracebacks with locals. The CLI never prints Python stack traces.
+
+### 11.5 Forensic output and remediation
+
+Render one Rich `Panel` per finding under a short result header (or an equivalent set of Rich groups that contains the same fields). Every dynamic value is inserted as `rich.text.Text` or through `rich.markup.escape`, so a filename containing `[` cannot inject markup. Each finding panel MUST show:
+
+- **Secret Type**: `label_for_secret_type(secret_type)` plus the raw enum/category code when helpful.
+- **Masked Value**: `masked_value` only. For semantic findings, `n/a (semantic)`.
+- **Destination**: `destination_file:destination_line`; append `:<destination_column>` when column is meaningful. Include the commit short SHA (first 12 characters) for unpushed/CI findings.
+- **Match**: `exact`, `partial`, `unmatched`, or `semantic`. Include confidence from the finding.
+- **Origin Trace**: for each origin, source type code and label, `source_location`, optional `session_id`, first seen, last seen, expiry, and any linked file-access evidence (`Read`/`Write` tool, path, source location). When no origin exists, print `No matching origin in Provenance Memory.` Order origins oldest first. Never show raw values.
+- **Remediation Commands**: a list generated by the shared remediation helper from the finding, mode, range argument, and log argument. The CLI never executes these commands.
+
+The clean summary states the mode and counts (for example: `leaktrace: no leaks found [mode=staged, blocks=12, files=3, semantic=disabled]`). With fallback, say `semantic=fallback`; with strict failure there is no clean summary. The header for a leaking scan may show mode, finding count, and semantic status; it must not show raw text.
+
+**Remediation helper contract**
+
+The helper lives in `forensics.py` (`remediation_for(finding, mode, *, range_spec=None, log_arg=None)` or equivalent), so guard and scanners can fill `ForensicFinding.remediation` without importing `cli.py`. `mode` is `staged`, `unpushed`, `ci`, `log`, or `guard`. Mode `guard` returns only the first comment (there is no scan command to re-run). The CLI only renders the list.
+
+- First entry for a non-semantic finding: `# Treat this as compromised: rotate or revoke the affected credential now.` For a semantic finding: `# Remove the disclosed content and rotate any credentials it exposes.`
+- `staged`: `git restore --staged -- <dest>`, `# Remove the secret from <dest>, then:`, `git add -- <dest>`, `leaktrace scan --staged`.
+- `unpushed`: `# Remove the secret from <dest> and rewrite the affected unpushed commits before pushing.`, `leaktrace scan --unpushed`.
+- `ci`: `# Remove the secret from <dest> and rewrite the affected branch commits before pushing.`, `leaktrace scan --ci --range <range>`.
+- `log`: `# Remove the secret from <dest> and rotate it.`, `leaktrace scan --log <log_arg>`.
+- Every interpolated path, range, and log argument is shell-quoted with `shlex.quote`. `<dest>` is the finding's `destination_file`. If the same finding repeats across commits, each panel uses its own destination. Comments are intentionally copy-safe; rotate/rewrite steps are instructions, not automatic actions.
+
+## 12. Security requirements and residual risks
+
+**Zero-plaintext boundary.** leaktrace guarantees that its own database, WAL/SHM files, logs, errors, and CLI output contain no raw secret. It does not encrypt or clean the original sources: `.env` files, Claude Code transcripts, Git objects, CI artifacts, and logs remain plaintext under their own controls. The provenance DB stores exact SHA-256 hashes, domain-separated n-gram hashes, and deliberate 8-character previews (first 4 and last 4, or `****`). It is not encrypted and can be read by the same user and by anyone who obtains the file. SHA-256 hashes of weak or guessable secrets can be brute-forced offline; 0600 file permissions, 0700 state directories, and TTL expiry reduce exposure but do not remove this risk. Do not commit `.leaktrace/`.
+
+**Local metadata.** File-access events store sensitive filenames and session/turn references, not contents. `claude_scope="repo"` limits which transcripts enter local memory; `all` is an explicit broader choice. TTL applies to access events and fingerprints. A missing Claude directory and unsupported or unrelated files are never treated as errors that block work.
+
+**Network.** The only network destination is the configured Ollama base URL, validated as loopback before use. Requests ignore proxy environment variables, do not follow redirects, and contain deterministically redacted text. Ollama itself and its logs are outside leaktrace's control; run a trusted local instance. Model output is untrusted input to the JSON parser, is length-limited, and is redacted before display. No telemetry, update checks, or provider validation calls exist.
+
+**Subprocesses.** Git is invoked without a shell. Only validated commit SHAs and refs generated by Git are reused. Range input is validated before use. Environment variables set `LC_ALL=C` and `GIT_TERMINAL_PROMPT=0`; no fetch, push, or remote Git operation runs during scans. Remediation commands are printed only and never executed. Hook installation writes only static scripts and refuses unmanaged hooks.
+
+**Resource bounds.** Enforce the decode depth and attempt budgets, URL-value budget, Base64 blob cap, env file size cap, Claude file size and file count caps, log size cap, JSON nesting cap, and 12,000-character semantic blocks. Directory log scans skip binary, symlinked, and oversized entries with warnings; a skipped artifact could contain a leak, so inspect warnings in CI. Explicit single-file inputs fail closed.
+
+**Known v0.1 limitations.** Inbound guard traffic is indexed and allowed (D-05). `block_outbound=false` bypasses outbound checks by design. Windowed streaming can release a prefix of a secret longer than the holdback; buffer mode is the safe default. CI mode checks the net diff, so a secret added and removed inside the range is not reported there. Unpushed mode skips merge commits. Raw `.env` values shorter than 4 characters are not indexed, and short secrets below the n-gram run threshold have no partial lineage. The semantic layer is a probabilistic classifier, not a guarantee, and is disabled by default. leaktrace does not rotate credentials; rotation remains a manual step after exposure.
+
+## 13. Testing and verification contract
+
+**Environment and isolation**
+
+- Run tests with `uv run pytest` after `uv sync --extra dev`. The system Python 3.9 is not used.
+- Tests use only synthetic secrets shaped to match detector rules, created in fixtures. They must never read the real `~/.claude`, real `.env` files, real environment secrets, or the network. Use `tmp_path`; isolate `HOME`, `XDG_CONFIG_HOME`, and `LEAKTRACE_*` variables for subprocesses.
+- Use `httpx.MockTransport` for `OllamaSemanticAnalyzer`/`SemanticGuard` tests. For a CLI `--ollama` success path, use a stub HTTP server bound to `127.0.0.1` on an ephemeral port, or an injected transport. No test may depend on a running Ollama install.
+- Real Git tests create repositories under `tmp_path` with fixed `user.name`, `user.email`, and `init.defaultBranch=main`. Hook execution tests prepend the active environment's script directory (`Path(sys.executable).parent`, where the `leaktrace` console script lives) to `PATH` so the static hook finds the executable. Pushes go only to a temporary bare repository under `tmp_path`.
+- `pytest-asyncio` runs in auto mode as configured in `pyproject.toml`. All tests must pass with no skipped required cases.
+
+**Required coverage by file**
+
+| File | Must cover |
+|---|---|
+| `tests/test_config.py` | `DEFAULT_CONFIG_TEXT` parses to default `AppConfig()` and includes every Section 5 key; env overrides and precedence; nearest-config search; DB resolution for explicit relative/absolute paths, config-local, repo-local state, and global fallback; workspace/Claude path resolution; invalid config raises `ConfigError`; non-loopback Ollama URL rejected when requested. |
+| `tests/test_detector.py` | Positive case for every signature/type; placeholder and template negatives; entropy strictly above 4.5, minimum length, mixed-letter/digit requirement, UUID and Git-SHA/hex-only filters, overlap suppression; generic assignments; single and recursive Base64 (standard and URL-safe) and hex decoding; depth/attempt budgets; URL query and path secrets; Markdown-image and HTML-image exfiltration; sensitive query parameters; dedupe priority; `redact()`; `raw_value` absent from repr and `model_dump()`. |
+| `tests/test_memory_store.py` | File DB uses WAL; record/upsert preserves `created_at` and refreshes expiry; TTL expiry hidden and purged; exact lookup ordering; partial matching at the 9-character boundary, below threshold, non-consecutive n-grams, multiple origins, and `exclude_spans`; `ngram_size` metadata; file-access upsert/TTL/filtering; 0600 files and 0700 state dir on POSIX. Zero-plaintext test writes a long synthetic secret, checkpoints and reads `provenance.db`, `-wal`, and `-shm` bytes, and asserts the full raw value and an unmasked middle slice (length at least the n-gram size, excluding the preview) are absent. Assert reprs and errors are clean. |
+| `tests/test_semantic.py` | Mocked request has `stream=false`, `format=json`, model, temperature 0, and no raw deterministic secret (redaction happens before send); category aliases and unknown categories; confidence clamping; explanation sanitizing and length cap; code-fence parsing; malformed JSON/missing response/HTTP error/timeout fallback; strict mode raises `SemanticUnavailableError`; fallback caching; non-loopback URL rejected before transport use; error strings contain no raw input. |
+| `tests/test_indexers.py` | Env: `.env`, `.env.local`, nested files, export/quotes/comments, line numbers, template skip, skipped directories, symlink skip, size-limit error, sensitive-key short values, idempotent re-index. Claude: missing directory empty; JSONL and JSON formats; malformed line; session/turn locations; sanitized session ID; repo scope includes matching cwd and excludes other repo and unknown-hint files; `all` includes everything; settings/credential files and symlinks skipped; access events for sensitive Read/Write paths only; non-sensitive paths ignored; access event TTL. |
+| `tests/test_forensics.py` | Finding assembly from seeded memory: exact, partial, and unmatched matches; ordering; offset-to-line mapping; semantic-to-finding conversion; remediation strings for every mode including `guard`; file-access lineage attaches to matching `ENV_FILE` and same-session `CLAUDE_CODE` origins, and does not attach on session, path, or expiry mismatch. |
+| `tests/test_guard.py` | Sync, async, and method decoration preserves metadata; nested dict/list/message/tool-call extraction and JSON-encoded argument extraction; inbound secret recorded under `RUNTIME_INPUT`, `RAG_DOC`, or `TOOL_CALL` with `guard:` location and allowed through; outbound exact, partial, and unmatched deterministic leaks block with safe lineage; clean calls return unchanged; `block_outbound=false` bypass; `ollama=False` disables config-enabled Ollama; mocked semantic prompt-injection block inbound and semantic leak block outbound; strict unavailable raises `SemanticUnavailableError`; sync and async generator buffer mode blocks split secrets before first yielded chunk; buffer mode preserves chunk boundaries on clean streams; window mode catches a secret within holdback; non-string chunk raises; generator exception propagates; exception text/repr has no raw secret; env auto-index once. |
+| `tests/test_git_scanner.py` | Real temporary repos. Staged added-line detection and file:line mapping, removed-only secret not flagged, unborn branch works. Unpushed with a remote: only new commits flagged; without remote: all non-merge commits plus warning; no commits clean with warning. CI range: only PR-introduced changes; base content and deletions ignored; merge-base behavior; invalid range errors. Log file and recursive directory: detection, line numbers; directory binary/symlink/oversize skip warnings; empty directory; explicit missing/unreadable/oversize/binary file errors. Env auto-index lineage `ENV_FILE .env:<line>` attaches in CLI or seeded scanner tests. Partial lineage, commit field, multi-hunk mapping, and ordering. |
+| `tests/test_cli.py` | `init` creates config/dir/DB, adds `.gitignore` once, is idempotent, preserves existing config, and respects an existing custom `memory.db_path` or `LEAKTRACE_DB_PATH`. `install-hooks` writes executable hooks with exact commands, is idempotent, refuses unmanaged hooks without changes, fails outside Git. Real `git commit` is blocked by pre-commit on a staged secret and succeeds when clean. Real `git push` to a temporary bare remote is blocked by pre-push on an unpushed secret and succeeds when clean. Exit codes 0/1/2 for all modes. Mocked-unavailable Ollama without `--strict` warns and completes deterministically; with `--strict` exits 2. Stub loopback Ollama success path prints a semantic finding. Panel contains Secret Type, Masked Value, Destination, Origin Trace, and Remediation; Rich markup in paths is escaped; stdout, stderr, and captured logs contain no raw secret. |
+
+**Live CLI dry run (required at the end)**
+
+Run the installed CLI against a temporary Git repository with synthetic secrets, not this project's real data. The run must show:
+
+1. `leaktrace init` output, the created `.leaktrace.toml` and `.leaktrace/provenance.db`, and the `.gitignore` entry.
+2. A staged source file containing a synthetic secret copied from a synthetic `.env` line. `leaktrace scan --staged` exits 1 and prints a Rich panel with the masked value, destination file:line, an `ENV_FILE .env:<line>` origin, and remediation commands. After removing the secret, the scan exits 0.
+3. A committed unpushed secret and/or a CI range scan with an origin trace.
+4. A `--log` scan of a Markdown image exfiltration line, and a guard example where `@trace_guard` raises `LeakBlockedError` with masked lineage.
+5. SQLite, WAL/SHM, and captured logs checked for the raw synthetic secrets; none present.
+
+**Acceptance checklist**
+
+- [ ] `uv sync --extra dev` and `uv run pytest` pass completely; `uv run leaktrace --help` works.
+- [ ] All modules in Section 4 exist; `import leaktrace` succeeds; no broken imports or TODO stubs remain.
+- [ ] Commands, flags, defaults, exit codes, and output fields match this spec.
+- [ ] Zero-plaintext tests and live checks pass.
+- [ ] `SPEC.md`, `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` agree; README and MIT LICENSE exist and are accurate.
+
+## 14. Delivery order
+
+1. **Step 1 — documentation (done when this file and the three agent rule files exist):** freeze the contract. No application code changes.
+2. **Step 2 — core hardening:** audit and update `config.py`, `models.py`, `errors.py`, `memory_store.py`, and `detector.py`; add `tests/test_config.py`, `tests/test_memory_store.py`, and `tests/test_detector.py`. Extend `IndexStats`, `FileAccessEvidence`, and config fields as specified. Write these tests now; they run once Step 3 restores the package import.
+3. **Step 3 — runtime, forensics, and indexers:** update both indexers and `semantic.py`; add `forensics.py`, `stream_buffer.py`, and `guard.py`; add `test_indexers.py`, `test_semantic.py`, `test_forensics.py`, and `test_guard.py`. This restores a working `import leaktrace`; run the full suite for Steps 2 and 3 here.
+4. **Step 4 — scanner and interface:** add `git_scanner.py` and `cli.py`; add hook installation and remediation; add README and LICENSE; add scanner and CLI tests, including real temporary Git hook runs.
+5. **Step 5 — verification:** run the complete test suite, execute the live dry run, verify zero-plaintext on every artifact, and report exact results. Update docs if any contract detail changed.
+
+## 15. Change control
+
+- This file is the single source of truth. If implementation reveals a conflict or an unworkable rule, stop, describe the conflict, and update this file before changing behavior. Do not silently drift.
+- When a locked decision, API, schema, CLI behavior, or test requirement changes, update `SPEC.md` first, then `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` in the same change. Update `README.md` when user-facing behavior or limits change.
+- Version stays `0.1.0` for this contract unless the user asks to bump it. New provider signatures, keyed hashing, remote Ollama, extra commands, JSON output, or database encryption require an explicit spec revision and user approval.

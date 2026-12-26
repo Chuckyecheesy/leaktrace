@@ -1,0 +1,41 @@
+---
+description: leaktrace v0.1 architecture, security invariants, and contribution rules
+globs:
+alwaysApply: true
+---
+
+# leaktrace project rules
+
+Read `SPEC.md` before changing code. It is the canonical contract. If this rule and `SPEC.md` differ, follow `SPEC.md` and fix this rule.
+
+## Non-negotiable invariants
+
+- Never write raw secrets or unmasked secret substrings to SQLite, WAL/SHM files, logs, errors, CLI output, tests' captured output, or documentation examples.
+- Store only SHA-256 exact hashes, domain-separated SHA-256 n-gram hashes, `first4****last4` previews (or `****` for short values), and origin metadata.
+- Detection is offline by default. The only network call allowed is to a loopback Ollama URL, after deterministic secrets are redacted. Never send text to a remote host.
+- Use synthetic secret values in tests. Never read the real `~/.claude`, real `.env` files, or real credentials during tests.
+- Build Git subprocess arguments as lists. Never use `shell=True`. Never run destructive Git commands from the tool.
+- Do not commit, push, or rewrite history unless the user asks.
+
+## Architecture
+
+- Dependency order: `models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `git_scanner` → `cli`.
+- Complete and harden the existing draft. Do not restart it or add runtime dependencies (`typer`, `rich`, `pydantic`, `httpx` only).
+- Keep policy out of `cli.py`; it validates, runs the pipeline, renders Rich output, and sets exit codes. Shared finding assembly, lineage, and remediation live in `forensics.py`.
+- Exit codes: `0` clean, `1` findings, `2` usage/config/runtime failure. `--strict` only matters when Ollama is requested.
+- Every contract change starts in `SPEC.md`, then update `AGENTS.md`, `CLAUDE.md`, and this rule if needed.
+
+## Environment and checks
+
+- Python 3.11+ only. Use `uv`, not the system Python 3.9.
+- Setup: `uv sync --extra dev`.
+- Tests: `uv run pytest`. The suite must pass completely before an implementation milestone is reported done (Step 1 is docs-only and adds no suite).
+- Run a focused test for changed logic, then the full suite for milestones.
+- Never weaken a test or hide an error to get a green run. Fix the cause.
+
+## Where the rules live
+
+- `SPEC.md`: full design, schema, APIs, edge cases, and acceptance criteria.
+- `AGENTS.md`: project instructions for Freebuff/Codex.
+- `CLAUDE.md`: project instructions for Claude Code.
+- `.cursor/rules/leaktrace.mdc`: this always-apply Cursor rule.
