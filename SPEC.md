@@ -128,7 +128,7 @@ leaktrace/
     └── test_cli.py
 ```
 
-**Current draft state (before Step 2):** the tree contains `pyproject.toml`, `.gitignore`, and the modules marked "exists". `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, `README.md`, `LICENSE`, and all tests are missing. `__init__.py` imports the missing `guard.py`; the package cannot import until Step 3 adds `guard.py`. `pyproject.toml` references a missing `README.md`. `DEFAULT_CONFIG_TEXT` in `config.py` lacks the new guard/indexer settings below.
+**Implementation status (after Step 2):** `config.py`, `models.py`, `errors.py`, `detector.py`, and `memory_store.py` are hardened against this spec, and `tests/conftest.py`, `tests/test_config.py`, `tests/test_memory_store.py`, and `tests/test_detector.py` exist. `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, `LICENSE`, and the remaining tests are still missing. `__init__.py` loads `TraceGuard` and `trace_guard` lazily from `guard.py`, so `import leaktrace` works now and those two names resolve once Step 3 adds `guard.py`. `README.md` is a short placeholder that Step 4 expands. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template.
 
 **Module ownership**
 

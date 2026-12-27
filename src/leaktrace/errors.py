@@ -5,9 +5,17 @@ Messages in this module must never include raw secret values.
 
 from __future__ import annotations
 
-from typing import Iterable
+from collections.abc import Iterable
 
 from .models import ForensicFinding
+
+__all__ = [
+    "ConfigError",
+    "LeakBlockedError",
+    "LeakTraceError",
+    "ScannerError",
+    "SemanticUnavailableError",
+]
 
 
 class LeakTraceError(Exception):
@@ -27,25 +35,38 @@ class ConfigError(LeakTraceError):
 
 
 class LeakBlockedError(LeakTraceError):
-    """Raised by the guard when outbound text contains a leak."""
+    """Raised by the guard when inbound prompt injection or outbound leaks occur.
 
-    def __init__(self, findings: Iterable[ForensicFinding] = (), reason: str | None = None):
+    The message lists only safe finding fields: secret type, masked value,
+    destination, and origin labels. Raw values and unredacted input never
+    appear in the message, ``str(exc)``, or ``repr(exc)``.
+    """
+
+    def __init__(
+        self,
+        findings: Iterable[ForensicFinding] = (),
+        reason: str | None = None,
+    ) -> None:
         self.findings = list(findings)
         self.reason = reason
         if self.findings:
-            parts = []
+            parts: list[str] = []
             for finding in self.findings:
-                origin = ", ".join(
-                    f"{item.source_type} {item.source_location}" for item in finding.origins
-                )
+                labels: list[str] = []
+                for origin in finding.origins:
+                    label = f"{origin.source_type} {origin.source_location}"
+                    if label not in labels:
+                        labels.append(label)
                 detail = (
                     f"{finding.secret_type} [{finding.masked_value}] at "
                     f"{finding.destination_file}:{finding.destination_line}"
                 )
-                if origin:
-                    detail += f" (origin: {origin})"
+                if labels:
+                    detail += f" (origin: {', '.join(labels)})"
                 parts.append(detail)
-            message = "Outbound leak blocked: " + "; ".join(parts)
+            prefix = reason or "Outbound leak blocked"
+            message = f"{prefix}: " + "; ".join(parts)
         else:
             message = reason or "Outbound leak blocked"
         super().__init__(message)
+        self.message = message

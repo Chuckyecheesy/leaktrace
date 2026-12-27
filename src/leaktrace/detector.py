@@ -14,12 +14,14 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Iterable
-from urllib.parse import unquote, unquote_plus
+from urllib.parse import unquote
 
 from pydantic import SecretStr
 
 from .config import DetectionSettings
 from .models import SecretCandidate, SecretType
+
+__all__ = ["Detector", "is_placeholder", "is_ignored_entropy_token", "shannon_entropy"]
 
 # --------------------------------------------------------------------------
 # Token helpers
@@ -29,7 +31,9 @@ _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 _HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
-_ENTROPY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{%d,}(?![A-Za-z0-9+/_=-])")
+_ENTROPY_PATTERN = (
+    r"(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{%d,}(?![A-Za-z0-9+/_=-])"
+)
 
 _PLACEHOLDER_EXACT = {
     "changeme",
@@ -84,7 +88,8 @@ _PLACEHOLDER_PREFIXES = (
     "system.getenv",
     "environment.",
 )
-_PLACEHOLDER_MARKERS = ("<", ">", "${", "{{", "<%", "%(", "your_", "your-", "xxxx", "****")
+_PLACEHOLDER_MARKERS = ("<", ">", "${", "{{", "<%", "%(", "xxxx", "****")
+_PLACEHOLDER_ONLY_RE = re.compile(r"[*xX._\-]+")
 
 
 def shannon_entropy(value: str) -> float:
@@ -93,7 +98,9 @@ def shannon_entropy(value: str) -> float:
         return 0.0
     counts = Counter(value)
     length = len(value)
-    return -sum((count / length) * math.log2(count / length) for count in counts.values())
+    return -sum(
+        (count / length) * math.log2(count / length) for count in counts.values()
+    )
 
 
 def is_placeholder(value: str) -> bool:
@@ -106,18 +113,16 @@ def is_placeholder(value: str) -> bool:
         return True
     if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
         return True
-    if re.fullmatch(r"[*xX._\-]+", lowered):
+    if _PLACEHOLDER_ONLY_RE.fullmatch(lowered):
         return True
     return False
 
 
 def is_ignored_entropy_token(token: str) -> bool:
-    """Filter Git SHAs and standard UUIDs (plus low-signal candidates)."""
+    """Filter UUIDs, hex-only digests (Git SHAs), and non-secret shapes."""
     if _UUID_RE.fullmatch(token):
         return True
     if _HEX_ONLY_RE.fullmatch(token):
-        # Git abbreviated/full SHAs and other hex digests; hex secrets are
-        # handled by the dedicated hex decoder instead.
         return True
     if not any(ch.isdigit() for ch in token):
         return True
@@ -134,40 +139,55 @@ def _is_printable_text(text: str) -> bool:
 # Regex signatures
 # --------------------------------------------------------------------------
 
-_FLAGS = re.IGNORECASE | re.MULTILINE
+# Token boundaries reject adjacent [A-Za-z0-9_-] characters.
+_B_L = r"(?<![A-Za-z0-9_-])"
+_B_R = r"(?![A-Za-z0-9_-])"
 
-_OPENAI_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
-)
 _ANTHROPIC_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
+    _B_L + r"sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}" + _B_R
+)
+_OPENAI_RE = re.compile(
+    _B_L + r"sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}" + _B_R
 )
 _AWS_KEY_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}(?![A-Za-z0-9])"
+    _B_L + r"(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[A-Z0-9]{16}" + _B_R
 )
 _AWS_SECRET_RE = re.compile(
-    r"(?i)\baws_secret_access_key\b\s*[:=]\s*[\"']?([A-Za-z0-9/+=]{40})[\"']?"
+    r"(?i)(?<![A-Za-z0-9_-])aws_secret_access_key(?![A-Za-z0-9_-])\s*[:=]\s*"
+    r"[\"']?([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])[\"']?"
 )
-_GITHUB_CLASSIC_RE = re.compile(r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])")
-_GITHUB_PAT_RE = re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])")
+_GITHUB_RE = re.compile(
+    _B_L
+    + r"(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})"
+    + _B_R
+)
 _STRIPE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])"
+    _B_L + r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}" + _B_R
 )
-_SLACK_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])")
+_SLACK_TOKEN_RE = re.compile(_B_L + r"xox[baprs]-[A-Za-z0-9-]{10,}" + _B_R)
 _SLACK_WEBHOOK_RE = re.compile(
-    r"https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{16,}"
+    _B_L
+    + r"https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/"
+    + r"[A-Za-z0-9]{16,}"
+    + _B_R
 )
 _PRIVATE_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?"
+    r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----"
 )
 _PGP_PRIVATE_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----"
+    r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?"
+    r"-----END PGP PRIVATE KEY BLOCK-----"
 )
-_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_PRIVATE_KEY_HEADER_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+)
 _JWT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"
+    _B_L + r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*" + _B_R
 )
 
+# The quantifier lower bound is the smallest legal generic_min_length (6).
+# _generic_candidates enforces the configured minimum after matching.
 _GENERIC_ASSIGNMENT_RE = re.compile(
     r"""(?ix)
     (?<![A-Za-z0-9_.-])
@@ -176,9 +196,9 @@ _GENERIC_ASSIGNMENT_RE = re.compile(
        access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|token|secret)
     \s*[:=]\s*
     (?:
-        "(?P<dq>[^"\n]{8,})"
-        | '(?P<sq>[^'\n]{8,})'
-        | (?P<bare>[A-Za-z0-9+/=_.\-]{8,})
+        "(?P<dq>[^"\n]{6,})"
+        | '(?P<sq>[^'\n]{6,})'
+        | (?P<bare>[A-Za-z0-9+/=_.\-]{6,})
     )
     """
 )
@@ -186,15 +206,20 @@ _GENERIC_ASSIGNMENT_RE = re.compile(
 _B64_RE = re.compile(
     r"(?<![A-Za-z0-9+/_=-])(?P<blob>[A-Za-z0-9+/_-]{16,}={0,2})(?![A-Za-z0-9+/_=-])"
 )
-_HEX_RE = re.compile(r"(?<![0-9A-Fa-f])(?P<blob>[0-9A-Fa-f]{16,})(?![0-9A-Fa-f])")
+_HEX_RE = re.compile(
+    r"(?<![0-9A-Fa-f])(?P<blob>(?:[0-9A-Fa-f]{2}){8,})(?![0-9A-Fa-f])"
+)
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+")
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(?P<url>https?://[^\s)]+)")
-_HTML_IMAGE_RE = re.compile(r"(?i)<img\b[^>]*?\bsrc\s*=\s*[\"'](?P<url>https?://[^\"']+)[\"']")
+_HTML_IMAGE_RE = re.compile(
+    r"(?i)<img\b[^>]*?\bsrc\s*=\s*[\"'](?P<url>https?://[^\"']+)[\"']"
+)
 
 _SENSITIVE_PARAM_RE = re.compile(
-    r"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
-    r"private[_-]?key|auth|credential|session|sig|signature)"
+    r"(?i)(?<![a-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key|"
+    r"access[_-]?key|private[_-]?key|auth|credential|session|sig|signature)"
+    r"(?![a-z0-9])"
 )
 
 
@@ -208,20 +233,65 @@ class _Signature:
 
 
 _SIGNATURES: tuple[_Signature, ...] = (
-    _Signature("anthropic_api_key", SecretType.ANTHROPIC_API_KEY.value, _ANTHROPIC_RE, 0, 0.99),
-    _Signature("openai_api_key", SecretType.OPENAI_API_KEY.value, _OPENAI_RE, 0, 0.99),
-    _Signature("aws_access_key_id", SecretType.AWS_ACCESS_KEY_ID.value, _AWS_KEY_ID_RE, 0, 0.98),
-    _Signature("aws_secret_access_key", SecretType.AWS_SECRET_ACCESS_KEY.value, _AWS_SECRET_RE, 1, 0.98),
-    _Signature("github_token", SecretType.GITHUB_TOKEN.value, _GITHUB_CLASSIC_RE, 0, 0.98),
-    _Signature("github_pat", SecretType.GITHUB_TOKEN.value, _GITHUB_PAT_RE, 0, 0.98),
-    _Signature("stripe_api_key", SecretType.STRIPE_API_KEY.value, _STRIPE_RE, 0, 0.98),
-    _Signature("slack_webhook_url", SecretType.SLACK_WEBHOOK_URL.value, _SLACK_WEBHOOK_RE, 0, 0.96),
-    _Signature("slack_token", SecretType.SLACK_TOKEN.value, _SLACK_TOKEN_RE, 0, 0.97),
-    _Signature("private_key_block", SecretType.PRIVATE_KEY.value, _PRIVATE_KEY_BLOCK_RE, 0, 0.99),
-    _Signature("pgp_private_key_block", SecretType.PRIVATE_KEY.value, _PGP_PRIVATE_KEY_BLOCK_RE, 0, 0.99),
-    _Signature("private_key_header", SecretType.PRIVATE_KEY.value, _PRIVATE_KEY_HEADER_RE, 0, 0.9),
+    _Signature(
+        "anthropic_api_key", SecretType.ANTHROPIC_API_KEY.value, _ANTHROPIC_RE, 0, 0.99
+    ),
+    _Signature(
+        "openai_api_key", SecretType.OPENAI_API_KEY.value, _OPENAI_RE, 0, 0.99
+    ),
+    _Signature(
+        "aws_access_key_id",
+        SecretType.AWS_ACCESS_KEY_ID.value,
+        _AWS_KEY_ID_RE,
+        0,
+        0.98,
+    ),
+    _Signature(
+        "aws_secret_access_key",
+        SecretType.AWS_SECRET_ACCESS_KEY.value,
+        _AWS_SECRET_RE,
+        1,
+        0.98,
+    ),
+    _Signature("github_token", SecretType.GITHUB_TOKEN.value, _GITHUB_RE, 0, 0.98),
+    _Signature(
+        "stripe_api_key", SecretType.STRIPE_API_KEY.value, _STRIPE_RE, 0, 0.98
+    ),
+    _Signature(
+        "slack_webhook_url",
+        SecretType.SLACK_WEBHOOK_URL.value,
+        _SLACK_WEBHOOK_RE,
+        0,
+        0.96,
+    ),
+    _Signature(
+        "slack_token", SecretType.SLACK_TOKEN.value, _SLACK_TOKEN_RE, 0, 0.97
+    ),
+    _Signature(
+        "private_key_block",
+        SecretType.PRIVATE_KEY.value,
+        _PRIVATE_KEY_BLOCK_RE,
+        0,
+        0.99,
+    ),
+    _Signature(
+        "pgp_private_key_block",
+        SecretType.PRIVATE_KEY.value,
+        _PGP_PRIVATE_KEY_BLOCK_RE,
+        0,
+        0.99,
+    ),
+    _Signature(
+        "private_key_header",
+        SecretType.PRIVATE_KEY.value,
+        _PRIVATE_KEY_HEADER_RE,
+        0,
+        0.90,
+    ),
     _Signature("jwt", SecretType.JWT.value, _JWT_RE, 0, 0.95),
 )
+
+_RECOGNISED_SIGNATURES = frozenset(signature.name for signature in _SIGNATURES)
 
 
 @dataclass
@@ -235,6 +305,10 @@ class Detector:
 
     def __init__(self, settings: DetectionSettings | None = None) -> None:
         self.settings = settings or DetectionSettings()
+        self._entropy_re = re.compile(
+            _ENTROPY_PATTERN % self.settings.entropy_min_length
+        )
+        self._max_depth = int(self.settings.max_decode_depth)
 
     # ------------------------------------------------------------------ public
     def detect(
@@ -247,31 +321,37 @@ class Detector:
     ) -> list[SecretCandidate]:
         if not text:
             return []
+        use_decoders = bool(include_decoders and self.settings.enable_decoders)
+        use_url = bool(include_url and self.settings.enable_url_inspector)
         budget = _Budget(
-            decodes=self.settings.max_decodes if include_decoders else 0,
-            url_values=500 if include_url else 0,
+            decodes=int(self.settings.max_decodes) if use_decoders else 0,
+            url_values=500 if use_url else 0,
         )
         candidates = self._scan_plain(
             text,
             depth=0,
             budget=budget,
-            include_generic=True,
-            include_entropy=include_entropy,
-            include_decoders=include_decoders,
-            include_url=include_url,
+            include_entropy=bool(include_entropy),
+            include_decoders=use_decoders,
+            include_url=use_url,
         )
         return self._dedupe(candidates)
 
     def redact(self, text: str) -> str:
-        """Mask detected secrets in free text (used for third-party explanations)."""
-        findings = self.detect(text)
-        if not findings:
+        """Mask detected secrets in free text (used to sanitize third-party text)."""
+        candidates = self.detect(text)
+        if not candidates:
             return text
-        result = text
-        for candidate in sorted(findings, key=lambda item: item.start, reverse=True):
-            if 0 <= candidate.start < candidate.end <= len(result):
-                result = result[: candidate.start] + candidate.masked_preview + result[candidate.end :]
-        return result
+        parts: list[str] = []
+        last = 0
+        for candidate in candidates:
+            if candidate.start < last:
+                continue
+            parts.append(text[last : candidate.start])
+            parts.append(candidate.masked_preview)
+            last = candidate.end
+        parts.append(text[last:])
+        return "".join(parts)
 
     # --------------------------------------------------------------- internals
     def _scan_plain(
@@ -280,7 +360,6 @@ class Detector:
         *,
         depth: int,
         budget: _Budget,
-        include_generic: bool,
         include_entropy: bool,
         include_decoders: bool,
         include_url: bool,
@@ -289,16 +368,31 @@ class Detector:
             return []
         candidates: list[SecretCandidate] = []
         candidates.extend(self._signature_candidates(text))
-        if include_generic:
-            candidates.extend(self._generic_candidates(text))
-
+        candidates.extend(self._generic_candidates(text))
         if include_entropy:
             candidates.extend(self._entropy_candidates(text, candidates))
-
-        if include_decoders and depth < self.settings.max_decode_depth:
-            candidates.extend(self._decoded_candidates(text, depth, budget))
-        if include_url and depth < self.settings.max_decode_depth:
-            candidates.extend(self._url_candidates(text, depth, budget))
+        if include_decoders and depth < self._max_depth:
+            candidates.extend(
+                self._decoded_candidates(
+                    text,
+                    depth,
+                    budget,
+                    include_entropy=include_entropy,
+                    include_decoders=include_decoders,
+                    include_url=include_url,
+                )
+            )
+        if include_url and (depth == 0 or depth < self._max_depth):
+            candidates.extend(
+                self._url_candidates(
+                    text,
+                    depth,
+                    budget,
+                    include_entropy=include_entropy,
+                    include_decoders=include_decoders,
+                    include_url=include_url,
+                )
+            )
         return self._dedupe(candidates)
 
     def _signature_candidates(self, text: str) -> list[SecretCandidate]:
@@ -326,7 +420,12 @@ class Detector:
         found: list[SecretCandidate] = []
         minimum = self.settings.generic_min_length
         for match in _GENERIC_ASSIGNMENT_RE.finditer(text):
-            group_name = "dq" if match.group("dq") is not None else "sq" if match.group("sq") is not None else "bare"
+            if match.group("dq") is not None:
+                group_name = "dq"
+            elif match.group("sq") is not None:
+                group_name = "sq"
+            else:
+                group_name = "bare"
             raw = match.group(group_name)
             if raw is None or len(raw) < minimum or is_placeholder(raw):
                 continue
@@ -347,18 +446,21 @@ class Detector:
     def _entropy_candidates(
         self, text: str, existing: Iterable[SecretCandidate]
     ) -> list[SecretCandidate]:
-        pattern = re.compile(_ENTROPY_TOKEN_RE.pattern % self.settings.entropy_min_length)
         existing_spans = [(item.start, item.end) for item in existing]
         found: list[SecretCandidate] = []
-        for match in pattern.finditer(text):
+        for match in self._entropy_re.finditer(text):
             token = match.group(0)
             start, end = match.span()
+            if is_placeholder(token):
+                continue
             if is_ignored_entropy_token(token):
                 continue
-            if any(start < ex_end and end > ex_start for ex_start, ex_end in existing_spans):
+            if any(
+                start < ex_end and end > ex_start
+                for ex_start, ex_end in existing_spans
+            ):
                 continue
-            entropy = shannon_entropy(token)
-            if entropy > self.settings.entropy_threshold:
+            if shannon_entropy(token) > self.settings.entropy_threshold:
                 found.append(
                     SecretCandidate(
                         secret_type=SecretType.HIGH_ENTROPY_SECRET.value,
@@ -367,13 +469,22 @@ class Detector:
                         end=end,
                         confidence=0.75,
                         detector="entropy",
-                        signature="shannon_entropy",
+                        signature="high_entropy_secret",
                     )
                 )
         return found
 
     # --------------------------------------------------------------- decoders
-    def _decoded_candidates(self, text: str, depth: int, budget: _Budget) -> list[SecretCandidate]:
+    def _decoded_candidates(
+        self,
+        text: str,
+        depth: int,
+        budget: _Budget,
+        *,
+        include_entropy: bool,
+        include_decoders: bool,
+        include_url: bool,
+    ) -> list[SecretCandidate]:
         found: list[SecretCandidate] = []
         seen_spans: set[tuple[int, int]] = set()
         for layer, pattern in (("base64", _B64_RE), ("hex", _HEX_RE)):
@@ -381,30 +492,33 @@ class Detector:
                 start, end = match.span("blob")
                 if (start, end) in seen_spans:
                     continue
-                blob = match.group("blob")
-                decoded = self._try_decode(blob, layer)
-                if decoded is None:
+                if layer == "base64" and end - start > 2_000_000:
                     continue
                 if budget.decodes <= 0:
                     return found
-                seen_spans.add((start, end))
+                # Every decode attempt, successful or not, consumes the shared budget.
                 budget.decodes -= 1
+                decided = self._try_decode(match.group("blob"), layer)
+                if decided is None:
+                    continue
+                seen_spans.add((start, end))
                 inner = self._scan_plain(
-                    decoded,
+                    decided,
                     depth=depth + 1,
                     budget=budget,
-                    include_generic=True,
-                    include_entropy=True,
-                    include_decoders=True,
-                    include_url=depth + 1 < self.settings.max_decode_depth,
+                    include_entropy=include_entropy,
+                    include_decoders=include_decoders,
+                    include_url=include_url,
                 )
                 for candidate in inner:
-                    found.append(self._wrap_candidate(candidate, start, end, layer, layer))
+                    found.append(
+                        self._wrap_decoded(candidate, start, end, layer)
+                    )
         return found
 
     @staticmethod
     def _try_decode(blob: str, layer: str) -> str | None:
-        if len(blob) > 2_000_000:
+        if layer == "base64" and len(blob) > 2_000_000:
             return None
         try:
             if layer == "base64":
@@ -428,26 +542,43 @@ class Detector:
         return decoded
 
     # -------------------------------------------------------------------- URLs
-    def _url_candidates(self, text: str, depth: int, budget: _Budget) -> list[SecretCandidate]:
+    def _url_candidates(
+        self,
+        text: str,
+        depth: int,
+        budget: _Budget,
+        *,
+        include_entropy: bool,
+        include_decoders: bool,
+        include_url: bool,
+    ) -> list[SecretCandidate]:
         found: list[SecretCandidate] = []
         md_spans = [(m.start("url"), m.end("url")) for m in _MD_IMAGE_RE.finditer(text)]
-        html_spans = [(m.start("url"), m.end("url")) for m in _HTML_IMAGE_RE.finditer(text)]
+        html_spans = [
+            (m.start("url"), m.end("url")) for m in _HTML_IMAGE_RE.finditer(text)
+        ]
+        flags = {
+            "include_entropy": include_entropy,
+            "include_decoders": include_decoders,
+            "include_url": include_url,
+        }
         for match in _URL_RE.finditer(text):
             if budget.url_values <= 0:
                 break
-            start, end = match.span()
+            start = match.start()
             url = match.group(0).rstrip(".,;:")
-            end = start + len(url)
             if len(url) < 10:
                 continue
-            if any(start >= md_start and start < md_end for md_start, md_end in md_spans):
+            if any(md_start <= start < md_end for md_start, md_end in md_spans):
                 context = "markdown_image"
-            elif any(start >= html_start and start < html_end for html_start, html_end in html_spans):
+            elif any(
+                html_start <= start < html_end for html_start, html_end in html_spans
+            ):
                 context = "html_image"
             else:
                 context = "url"
 
-            # Query string
+            # Query string values
             q_index = url.find("?")
             if q_index != -1:
                 frag_index = url.find("#", q_index)
@@ -455,32 +586,36 @@ class Detector:
                 query = url[q_index + 1 : query_end]
                 pair_offset = 0
                 for pair in query.split("&"):
-                    budget.url_values -= 1
-                    if budget.url_values <= 0:
-                        break
-                    if "=" in pair:
-                        raw_key, raw_value = pair.split("=", 1)
-                        value_offset = pair_offset + len(raw_key) + 1
-                    else:
-                        raw_key, raw_value = "", pair
-                        value_offset = pair_offset
-                    raw_span = (start + q_index + 1 + value_offset, start + q_index + 1 + value_offset + len(raw_value))
-                    decoded_value = unquote_plus(raw_value)
-                    key = unquote_plus(raw_key)
-                    found.extend(
-                        self._inspect_url_value(
-                            decoded_value,
-                            raw_span=raw_span,
-                            param_name=key,
-                            context=context,
-                            kind="url_query",
-                            depth=depth,
-                            budget=budget,
-                        )
-                    )
+                    if pair:
+                        if "=" in pair:
+                            raw_key, raw_value = pair.split("=", 1)
+                            value_offset = pair_offset + len(raw_key) + 1
+                        else:
+                            raw_key, raw_value = "", pair
+                            value_offset = pair_offset
+                        if raw_value:
+                            if budget.url_values <= 0:
+                                break
+                            budget.url_values -= 1
+                            raw_start = start + q_index + 1 + value_offset
+                            raw_end = raw_start + len(raw_value)
+                            found.extend(
+                                self._inspect_url_value(
+                                    unquote(raw_value),
+                                    raw_span=(raw_start, raw_end),
+                                    param_name=unquote(raw_key),
+                                    context=context,
+                                    kind="url_query",
+                                    depth=depth,
+                                    budget=budget,
+                                    **flags,
+                                )
+                            )
                     pair_offset += len(pair) + 1
+                if budget.url_values <= 0:
+                    return found
 
-            # Path segments
+            # Non-empty path segments
             scheme_end = url.find("://")
             if scheme_end != -1:
                 host_start = scheme_end + 3
@@ -495,22 +630,21 @@ class Detector:
                     segment_offset = 1
                     for segment in path.split("/")[1:]:
                         if segment:
-                            budget.url_values -= 1
                             if budget.url_values <= 0:
-                                break
-                            raw_span = (
-                                start + path_start + segment_offset,
-                                start + path_start + segment_offset + len(segment),
-                            )
+                                return found
+                            budget.url_values -= 1
+                            raw_start = start + path_start + segment_offset
+                            raw_end = raw_start + len(segment)
                             found.extend(
                                 self._inspect_url_value(
                                     unquote(segment),
-                                    raw_span=raw_span,
+                                    raw_span=(raw_start, raw_end),
                                     param_name="",
                                     context=context,
                                     kind="url_path",
                                     depth=depth,
                                     budget=budget,
+                                    **flags,
                                 )
                             )
                         segment_offset += len(segment) + 1
@@ -526,63 +660,110 @@ class Detector:
         kind: str,
         depth: int,
         budget: _Budget,
+        include_entropy: bool,
+        include_decoders: bool,
+        include_url: bool,
     ) -> list[SecretCandidate]:
         if not value:
             return []
         found: list[SecretCandidate] = []
-        sensitive_name = bool(param_name and _SENSITIVE_PARAM_RE.search(param_name))
         minimum = self.settings.generic_min_length
-        if sensitive_name and len(value) >= minimum and not is_placeholder(value):
+        if (
+            param_name
+            and _SENSITIVE_PARAM_RE.search(param_name)
+            and len(value) >= minimum
+            and not is_placeholder(value)
+        ):
             found.append(
                 SecretCandidate(
                     secret_type=SecretType.GENERIC_SECRET.value,
                     raw_value=SecretStr(value),
                     start=raw_span[0],
                     end=raw_span[1],
-                    confidence=0.9,
+                    confidence=0.90,
                     detector="url",
                     signature="sensitive_query_param",
                     encoding=kind,
                     context=context,
                 )
             )
-        if len(value) < minimum:
-            return found
         inner = self._scan_plain(
             value,
             depth=depth + 1,
             budget=budget,
-            include_generic=True,
-            include_entropy=True,
-            include_decoders=True,
-            include_url=(kind == "url_query" and depth + 1 < self.settings.max_decode_depth),
+            include_entropy=include_entropy,
+            include_decoders=include_decoders,
+            include_url=include_url,
         )
         for candidate in inner:
-            found.append(self._wrap_candidate(candidate, raw_span[0], raw_span[1], "url", kind, context=context))
+            found.append(
+                self._wrap_url(candidate, raw_span[0], raw_span[1], kind, context)
+            )
         return found
 
     # ---------------------------------------------------------------- wrapping
     @staticmethod
-    def _wrap_candidate(
+    def _decoded_confidence(inner_confidence: float) -> float:
+        return min(0.99, max(0.86, inner_confidence * 0.98))
+
+    @classmethod
+    def _make_wrapped(
+        cls,
         inner: SecretCandidate,
+        *,
         start: int,
         end: int,
         detector: str,
-        layer: str,
-        *,
-        context: str | None = None,
+        encoding: str,
+        context: str | None,
     ) -> SecretCandidate:
-        encoding = f"{layer}>{inner.encoding}" if inner.encoding else layer
         return SecretCandidate(
             secret_type=inner.secret_type,
             raw_value=SecretStr(inner.raw),
             start=start,
             end=end,
-            confidence=min(0.99, max(0.86, inner.confidence * 0.98)),
+            confidence=cls._decoded_confidence(inner.confidence),
             detector=detector,
             signature=inner.signature,
             encoding=encoding,
-            context=context if context is not None else inner.context,
+            context=context,
+        )
+
+    @classmethod
+    def _wrap_decoded(
+        cls,
+        inner: SecretCandidate,
+        start: int,
+        end: int,
+        layer: str,
+    ) -> SecretCandidate:
+        encoding = f"{layer}>{inner.encoding}" if inner.encoding else layer
+        return cls._make_wrapped(
+            inner,
+            start=start,
+            end=end,
+            detector=layer,
+            encoding=encoding,
+            context=inner.context,
+        )
+
+    @classmethod
+    def _wrap_url(
+        cls,
+        inner: SecretCandidate,
+        start: int,
+        end: int,
+        kind: str,
+        context: str,
+    ) -> SecretCandidate:
+        encoding = f"{inner.encoding}>{kind}" if inner.encoding else kind
+        return cls._make_wrapped(
+            inner,
+            start=start,
+            end=end,
+            detector="url",
+            encoding=encoding,
+            context=context,
         )
 
     @staticmethod
@@ -590,9 +771,9 @@ class Detector:
         if candidate.detector in {"base64", "hex"}:
             return 95
         if candidate.detector == "url":
-            if candidate.signature in {None, "sensitive_query_param", "generic_assignment"}:
-                return 70
-            return 88
+            if candidate.signature in _RECOGNISED_SIGNATURES:
+                return 88
+            return 70
         if candidate.detector == "regex":
             if candidate.signature == "generic_assignment":
                 return 40
@@ -613,7 +794,10 @@ class Detector:
         )
         accepted: list[SecretCandidate] = []
         for candidate in ranked:
-            if any(candidate.start < other.end and candidate.end > other.start for other in accepted):
+            if any(
+                candidate.start < other.end and candidate.end > other.start
+                for other in accepted
+            ):
                 continue
             accepted.append(candidate)
         accepted.sort(key=lambda item: (item.start, item.end, item.secret_type))

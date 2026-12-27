@@ -24,8 +24,8 @@ The provenance memory is SQLite in WAL mode. It stores hashes, masked previews, 
 
 ## Implementation status and approach
 
-- Step 1 produced the spec and agent docs. Application code is still the incomplete uncommitted draft that existed before Step 2.
-- Complete and harden that draft. Do not restart it. The draft has `config.py`, `models.py`, `detector.py`, `memory_store.py`, `semantic.py`, and the two indexers. Missing: `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, tests, `README.md`, and `LICENSE`. `__init__.py` currently imports the missing `guard.py`, so the package does not import yet.
+- Step 1 produced the spec and agent docs. Step 2 hardened `config.py`, `models.py`, `errors.py`, `detector.py`, and `memory_store.py`, and added `tests/conftest.py`, `tests/test_config.py`, `tests/test_memory_store.py`, and `tests/test_detector.py`.
+- Complete and harden the remaining draft. Do not restart it. Existing modules: `config.py`, `models.py`, `errors.py`, `detector.py`, `memory_store.py`, `semantic.py`, and the two indexers. Missing: `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, `LICENSE`, and the remaining test files. `README.md` is a short placeholder that Step 4 expands. `__init__.py` loads `TraceGuard` and `trace_guard` lazily from `guard.py`, so `import leaktrace` works and those names resolve once Step 3 adds `guard.py`.
 - Read the relevant existing modules before editing. Preserve public names imported from `leaktrace` unless you update every caller and the spec.
 - Follow the dependency order: `models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `git_scanner` → `cli`.
 - Shared finding assembly, lineage and file-access attachment, semantic-to-finding conversion, and remediation live in `forensics.py`. `guard.py` and `git_scanner.py` call it; `cli.py` only renders findings.

@@ -102,6 +102,46 @@ class SecretCandidate(BaseModel):
         return mask_secret(self.raw)
 
 
+class FileAccessEvidence(BaseModel):
+    """One sensitive file read or write observed in a Claude Code tool call.
+
+    The model stores paths and provenance metadata only, never file contents.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_path: str
+    tool_name: str
+    event_kind: Literal["read", "write"]
+    session_id: str | None = None
+    source_location: str
+    occurred_at: datetime
+
+
+class FileAccessRecord(BaseModel):
+    """A stored file-access event with row identity and TTL bookkeeping."""
+
+    id: int
+    file_path: str
+    tool_name: str
+    event_kind: Literal["read", "write"]
+    session_id: str | None = None
+    source_location: str
+    occurred_at: datetime
+    last_seen_at: datetime
+    expires_at: datetime
+
+    def to_evidence(self) -> FileAccessEvidence:
+        return FileAccessEvidence(
+            file_path=self.file_path,
+            tool_name=self.tool_name,
+            event_kind=self.event_kind,
+            session_id=self.session_id,
+            source_location=self.source_location,
+            occurred_at=self.occurred_at,
+        )
+
+
 class OriginTrace(BaseModel):
     source_type: str
     source_location: str
@@ -110,6 +150,7 @@ class OriginTrace(BaseModel):
     first_seen: datetime
     last_seen: datetime
     expires_at: datetime
+    file_access: list[FileAccessEvidence] = Field(default_factory=list)
 
 
 class MatchKind(str, Enum):
@@ -125,10 +166,10 @@ class ForensicFinding(BaseModel):
     secret_type: str
     masked_value: str
     detector: str
-    confidence: float
+    confidence: float = Field(ge=0.0, le=1.0)
     destination_file: str
-    destination_line: int
-    destination_column: int
+    destination_line: int = Field(ge=1)
+    destination_column: int = Field(ge=1)
     match_kind: MatchKind
     origins: list[OriginTrace] = Field(default_factory=list)
     remediation: list[str] = Field(default_factory=list)
@@ -157,6 +198,7 @@ class IndexStats(BaseModel):
     files_scanned: int = 0
     units_scanned: int = 0
     secrets_indexed: int = 0
+    access_events_indexed: int = 0
     errors: list[str] = Field(default_factory=list)
 
 

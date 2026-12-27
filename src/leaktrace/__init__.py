@@ -1,8 +1,12 @@
 """leaktrace: local-first stateful AI guardrail and leak forensics."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 from .config import AppConfig, load_config
 from .detector import Detector
-from .guard import LeakBlockedError, TraceGuard, trace_guard
+from .errors import LeakBlockedError
 from .memory_store import ProvenanceMemory
 
 __version__ = "0.1.0"
@@ -17,3 +21,19 @@ __all__ = [
     "load_config",
     "trace_guard",
 ]
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .guard import TraceGuard, trace_guard
+
+
+def __getattr__(name: str) -> Any:
+    """Load guard exports lazily so lower layers stay importable before guard.py exists."""
+    if name in {"TraceGuard", "trace_guard"}:
+        from . import guard
+
+        return getattr(guard, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
