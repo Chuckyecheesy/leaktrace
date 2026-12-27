@@ -364,6 +364,8 @@ def resolve_db_path(
     )
     configured = config.memory.db_path
     if configured:
+        if configured.strip() == ":memory:":
+            return Path(":memory:")
         path = Path(configured).expanduser()
         if path.is_absolute():
             return path

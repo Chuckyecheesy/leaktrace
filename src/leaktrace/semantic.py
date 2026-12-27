@@ -1,17 +1,20 @@
 """Optional local Ollama semantic detection layer.
 
-Runs only against a local Ollama endpoint by default. Any network, timeout or
-response-format failure falls back to deterministic-only mode unless ``strict``
-(fail-closed) is enabled.
+Runs only against a loopback Ollama endpoint. Deterministic secrets are redacted
+before any text is sent, and model output is sanitized before display. Any
+network, timeout, or response-format failure falls back to deterministic-only
+mode unless ``strict`` (fail-closed) is enabled.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
+from dataclasses import dataclass
 from typing import Any, Callable
 
-from .config import OllamaSettings
+from .config import OllamaSettings, validate_ollama_url
 from .errors import SemanticUnavailableError
 from .models import SemanticFinding, SemanticResult, SemanticStatus
 
@@ -20,17 +23,30 @@ try:  # httpx is a declared dependency but keep the layer optional at import tim
 except ImportError:  # pragma: no cover - exercised only with a stripped install
     httpx = None  # type: ignore[assignment]
 
+__all__ = [
+    "MAX_SEMANTIC_BLOCK_CHARS",
+    "OllamaSemanticAnalyzer",
+    "SemanticBlock",
+    "SemanticGuard",
+    "analyze_semantics",
+    "split_semantic_blocks",
+]
+
+MAX_SEMANTIC_BLOCK_CHARS = 12_000
+DEFAULT_EXPLANATION = "Semantic risk detected by local Ollama classifier."
+_MAX_ERROR_CHARS = 200
+_MAX_EXPLANATION_CHARS = 300
+
 _CATEGORY_ALIASES: dict[str, str] = {
     "LEAKED_SYSTEM_PROMPT": "LEAKED_SYSTEM_PROMPT",
     "SYSTEM_PROMPT_LEAK": "LEAKED_SYSTEM_PROMPT",
-    "SYSTEM_PROMPT_DISCLOSURE": "LEAKED_SYSTEM_PROMPT",
     "CONFIDENTIAL_BUSINESS_LOGIC": "CONFIDENTIAL_BUSINESS_LOGIC",
     "BUSINESS_LOGIC_LEAK": "CONFIDENTIAL_BUSINESS_LOGIC",
     "PROPRIETARY_BUSINESS_LOGIC": "CONFIDENTIAL_BUSINESS_LOGIC",
     "PROMPT_INJECTION": "PROMPT_INJECTION",
     "INDIRECT_PROMPT_INJECTION": "PROMPT_INJECTION",
 }
-_IGNORED_CATEGORIES = {"", "NONE", "NULL", "SAFE", "NO_LEAK", "NO_FINDING", "BENIGN"}
+_IGNORED_CATEGORIES = {"", "NONE", "SAFE", "NULL"}
 
 _PROMPT_TEMPLATE = """You are a security classifier for an AI guardrail.
 
@@ -51,9 +67,67 @@ CONTENT_END
 """
 
 
+@dataclass(frozen=True)
+class SemanticBlock:
+    """One semantic scan block and the zero-based physical line where it starts."""
+
+    text: str
+    start_line: int = 0
+
+
+def split_semantic_blocks(
+    text: str, max_chars: int = MAX_SEMANTIC_BLOCK_CHARS
+) -> list[SemanticBlock]:
+    """Split text into blocks of at most ``max_chars`` at line boundaries.
+
+    A single line longer than ``max_chars`` is hard-split. Joining block texts
+    returns the original text.
+    """
+    if not text:
+        return []
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+    blocks: list[SemanticBlock] = []
+    current: list[str] = []
+    current_len = 0
+    current_start = 0
+    line_no = 0
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line
+        if len(line) > max_chars:
+            if current:
+                blocks.append(SemanticBlock("".join(current), current_start))
+                current = []
+                current_len = 0
+            while len(line) > max_chars:
+                blocks.append(SemanticBlock(line[:max_chars], line_no))
+                line = line[max_chars:]
+            if line:
+                current_start = line_no
+                current = [line]
+                current_len = len(line)
+        elif line:
+            if current and current_len + len(line) > max_chars:
+                blocks.append(SemanticBlock("".join(current), current_start))
+                current = []
+                current_len = 0
+            if not current:
+                current_start = line_no
+            current.append(line)
+            current_len += len(line)
+        line_no += raw_line.count("\n")
+    if current:
+        blocks.append(SemanticBlock("".join(current), current_start))
+    return blocks
+
+
 def _strip_code_fence(text: str) -> str:
     stripped = text.strip()
-    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", stripped, re.DOTALL | re.IGNORECASE)
+    fence = re.match(
+        r"^```(?:json)?[ \t]*\r?\n?(.*?)\r?\n?```$",
+        stripped,
+        re.DOTALL | re.IGNORECASE,
+    )
     return fence.group(1) if fence else stripped
 
 
@@ -64,6 +138,16 @@ def _normalize_category(value: Any) -> str | None:
     if normalized in _IGNORED_CATEGORIES:
         return None
     return _CATEGORY_ALIASES.get(normalized)
+
+
+def _coerce_confidence(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.7
+    if math.isnan(number):
+        return 0.7
+    return max(0.0, min(1.0, number))
 
 
 class OllamaSemanticAnalyzer:
@@ -78,15 +162,17 @@ class OllamaSemanticAnalyzer:
         timeout_seconds: float | None = None,
         transport: Any | None = None,
         sanitizer: Callable[[str], str] | None = None,
-        max_input_chars: int = 12_000,
+        max_input_chars: int = MAX_SEMANTIC_BLOCK_CHARS,
     ) -> None:
         base = settings or OllamaSettings()
-        self.url = (url or base.url).rstrip("/")
-        self.model = model or base.model
-        self.timeout_seconds = float(timeout_seconds if timeout_seconds is not None else base.timeout_seconds)
+        self.url = (url if url is not None else base.url).strip().rstrip("/")
+        self.model = model if model is not None else base.model
+        self.timeout_seconds = float(
+            timeout_seconds if timeout_seconds is not None else base.timeout_seconds
+        )
         self.transport = transport
         self.sanitizer = sanitizer
-        self.max_input_chars = max_input_chars
+        self.max_input_chars = int(max_input_chars)
 
     @property
     def endpoint(self) -> str:
@@ -95,12 +181,15 @@ class OllamaSemanticAnalyzer:
     def analyze(self, text: str) -> list[SemanticFinding]:
         if httpx is None:
             raise SemanticUnavailableError("httpx is not installed")
-        if not text.strip():
+        validate_ollama_url(self.url)
+        if self.sanitizer is not None:
+            text = self.sanitizer(text)
+        prepared = text
+        if len(prepared) > self.max_input_chars:
+            prepared = prepared[: self.max_input_chars] + "\n[TRUNCATED]"
+        if not prepared.strip():
             return []
-        clipped = text
-        if len(clipped) > self.max_input_chars:
-            clipped = clipped[: self.max_input_chars] + "\n[TRUNCATED]"
-        prompt = _PROMPT_TEMPLATE.format(content=clipped)
+        prompt = _PROMPT_TEMPLATE.format(content=prepared)
         payload = {
             "model": self.model,
             "prompt": prompt,
@@ -113,16 +202,22 @@ class OllamaSemanticAnalyzer:
                 transport=self.transport,
                 timeout=self.timeout_seconds,
                 trust_env=False,
+                follow_redirects=False,
             ) as client:
                 response = client.post(self.endpoint, json=payload)
                 response.raise_for_status()
                 body = response.json()
-        except Exception as exc:  # Network, timeout, HTTP or JSON error.
+        except Exception as exc:
             raise SemanticUnavailableError(self._safe_error(exc)) from exc
-        if not isinstance(body, dict) or not isinstance(body.get("response"), str):
-            raise SemanticUnavailableError("Ollama response did not include a response field")
+        if not isinstance(body, dict):
+            raise SemanticUnavailableError("Ollama response must be a JSON object")
+        model_response = body.get("response")
+        if not isinstance(model_response, str):
+            raise SemanticUnavailableError(
+                "Ollama response did not include a string response field"
+            )
         try:
-            return self._parse_model_response(body["response"])
+            return self._parse_model_response(model_response)
         except SemanticUnavailableError:
             raise
         except Exception as exc:
@@ -132,24 +227,25 @@ class OllamaSemanticAnalyzer:
         cleaned = _strip_code_fence(raw)
         try:
             parsed = json.loads(cleaned)
-        except json.JSONDecodeError:
-            start, end = cleaned.find("{"), cleaned.rfind("}")
-            if start == -1 or end <= start:
-                raise SemanticUnavailableError("Ollama returned invalid semantic JSON") from None
-            try:
-                parsed = json.loads(cleaned[start : end + 1])
-            except json.JSONDecodeError:
-                raise SemanticUnavailableError("Ollama returned invalid semantic JSON") from None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raise SemanticUnavailableError(
+                "Ollama returned invalid semantic JSON"
+            ) from None
         if isinstance(parsed, list):
             items = parsed
         elif isinstance(parsed, dict):
-            items = parsed.get("findings", [])
-            if items is None:
+            if "findings" in parsed:
+                items = parsed["findings"]
+                if not isinstance(items, list):
+                    raise SemanticUnavailableError(
+                        "Ollama semantic findings must be a list"
+                    )
+            else:
                 items = []
-            if not isinstance(items, list):
-                raise SemanticUnavailableError("Ollama semantic findings must be a list")
         else:
-            raise SemanticUnavailableError("Ollama returned an unexpected semantic payload")
+            raise SemanticUnavailableError(
+                "Ollama returned an unexpected semantic payload"
+            )
 
         findings: list[SemanticFinding] = []
         for item in items:
@@ -158,19 +254,19 @@ class OllamaSemanticAnalyzer:
             category = _normalize_category(item.get("category"))
             if category is None:
                 continue
-            confidence_raw = item.get("confidence", 0.7)
-            try:
-                confidence = float(confidence_raw)
-            except (TypeError, ValueError):
-                confidence = 0.7
-            confidence = max(0.0, min(1.0, confidence))
+            confidence = _coerce_confidence(item.get("confidence", 0.7))
             explanation_raw = item.get("explanation", "")
-            explanation = explanation_raw if isinstance(explanation_raw, str) else ""
-            explanation = " ".join(explanation.split())[:300]
+            explanation = (
+                " ".join(explanation_raw.split())
+                if isinstance(explanation_raw, str)
+                else ""
+            )
+            explanation = explanation[:_MAX_EXPLANATION_CHARS]
             if self.sanitizer is not None:
-                explanation = self.sanitizer(explanation)[:300]
-            if not explanation:
-                explanation = "Semantic risk detected by local Ollama classifier."
+                explanation = self.sanitizer(explanation)
+            explanation = explanation[:_MAX_EXPLANATION_CHARS]
+            if not explanation.strip():
+                explanation = DEFAULT_EXPLANATION
             findings.append(
                 SemanticFinding(
                     secret_type=category,
@@ -182,11 +278,13 @@ class OllamaSemanticAnalyzer:
 
     def _safe_error(self, exc: Exception) -> str:
         if httpx is not None and isinstance(exc, httpx.TimeoutException):
-            return f"Ollama request timed out after {self.timeout_seconds:g}s"
-        message = " ".join(str(exc).split())[:200]
-        if self.sanitizer is not None:
-            message = self.sanitizer(message)
-        return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+            message = f"Ollama request timed out after {self.timeout_seconds:g}s"
+        else:
+            text = " ".join(str(exc).split())
+            if self.sanitizer is not None:
+                text = self.sanitizer(text)
+            message = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+        return message[: _MAX_ERROR_CHARS]
 
 
 class SemanticGuard:
@@ -211,25 +309,37 @@ class SemanticGuard:
         )
         self._unavailable_error: str | None = None
 
+    @property
+    def model(self) -> str:
+        return getattr(self.analyzer, "model", self.settings.model)
+
     def analyze(self, text: str) -> SemanticResult:
         if not self.use_ollama:
             return SemanticResult(status=SemanticStatus(requested=False), findings=[])
+        url = getattr(self.analyzer, "url", None) or self.settings.url
+        validate_ollama_url(url)
         if self._unavailable_error is not None:
             return self._handle_unavailable(self._unavailable_error)
         try:
             findings = self.analyzer.analyze(text)
         except SemanticUnavailableError as exc:
-            self._unavailable_error = str(exc)
+            self._unavailable_error = self._sanitize_error(str(exc))
             return self._handle_unavailable(self._unavailable_error)
         return SemanticResult(
             status=SemanticStatus(
                 requested=True,
                 used=True,
                 fallback=False,
-                model=self.analyzer.model,
+                model=self.model,
             ),
             findings=findings,
         )
+
+    def _sanitize_error(self, message: str) -> str:
+        text = " ".join(message.split())
+        if self.sanitizer is not None:
+            text = self.sanitizer(text)
+        return text[:_MAX_ERROR_CHARS]
 
     def _handle_unavailable(self, error: str) -> SemanticResult:
         if self.strict:
@@ -239,7 +349,7 @@ class SemanticGuard:
                 requested=True,
                 used=False,
                 fallback=True,
-                model=self.analyzer.model,
+                model=self.model,
                 error=error,
             ),
             findings=[],

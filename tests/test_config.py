@@ -704,3 +704,10 @@ def test_resolve_ollama_enabled_precedence():
     disabled = parse_config({"ollama": {"enabled": False}})
     assert resolve_ollama_enabled(disabled) is False
     assert resolve_ollama_enabled(disabled, True) is True
+
+
+def test_resolve_db_path_accepts_memory_database(tmp_path):
+    config = AppConfig(memory=MemorySettings(db_path=":memory:"))
+    assert resolve_db_path(config, cwd=tmp_path) == Path(":memory:")
+    env_config = load_config(tmp_path, environ={"LEAKTRACE_DB_PATH": ":memory:"}).config
+    assert resolve_db_path(env_config, cwd=tmp_path) == Path(":memory:")

@@ -128,7 +128,7 @@ leaktrace/
     └── test_cli.py
 ```
 
-**Implementation status (after Step 2):** `config.py`, `models.py`, `errors.py`, `detector.py`, and `memory_store.py` are hardened against this spec, and `tests/conftest.py`, `tests/test_config.py`, `tests/test_memory_store.py`, and `tests/test_detector.py` exist. `forensics.py`, `guard.py`, `cli.py`, `git_scanner.py`, `stream_buffer.py`, `LICENSE`, and the remaining tests are still missing. `__init__.py` loads `TraceGuard` and `trace_guard` lazily from `guard.py`, so `import leaktrace` works now and those two names resolve once Step 3 adds `guard.py`. `README.md` is a short placeholder that Step 4 expands. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template.
+**Implementation status (after Step 3):** `config.py`, `models.py`, `errors.py`, `detector.py`, and `memory_store.py` are hardened, and `semantic.py`, `forensics.py`, `stream_buffer.py`, `guard.py`, and both indexers are complete against this spec. Tests exist for config, memory store, detector, semantic, forensics, guard, and indexers. `__init__.py` loads `TraceGuard` and `trace_guard` lazily from `guard.py`; both work. `cli.py`, `git_scanner.py`, `LICENSE`, and `tests/test_git_scanner.py` and `tests/test_cli.py` are still missing. `README.md` is a short placeholder that Step 4 expands. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template.
 
 **Module ownership**
 
