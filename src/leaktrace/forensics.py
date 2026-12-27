@@ -26,6 +26,8 @@ from .semantic import (
 )
 
 __all__ = [
+    "MAX_JSON_STRING_CHARS",
+    "MAX_VALUE_DEPTH",
     "SEMANTIC_MASKED_VALUE",
     "attach_file_access",
     "build_findings",
@@ -35,6 +37,7 @@ __all__ = [
     "offset_to_position",
     "probe_semantic",
     "remediation_for",
+    "select_partial_matches",
     "semantic_findings_for_text",
     "semantic_to_finding",
     "sort_findings",
@@ -42,6 +45,8 @@ __all__ = [
 
 SEMANTIC_MASKED_VALUE = "n/a (semantic)"
 SEMANTIC_DEFAULT_EXPLANATION = "Semantic risk detected by local Ollama classifier."
+MAX_VALUE_DEPTH = 32
+MAX_JSON_STRING_CHARS = 2_000_000
 _FIRST_NON_SEMANTIC = (
     "# Treat this as compromised: rotate or revoke the affected credential now."
 )
@@ -117,6 +122,29 @@ def finding_sort_key(finding: ForensicFinding) -> tuple[Any, ...]:
 def sort_findings(findings: Sequence[ForensicFinding]) -> list[ForensicFinding]:
     """Stable report ordering from SPEC.md Section 10.2."""
     return sorted(findings, key=finding_sort_key)
+
+
+def select_partial_matches(
+    partials: Sequence[Any],
+    *,
+    exclude_spans: Sequence[tuple[int, int]] = (),
+) -> list[Any]:
+    """Select non-overlapping partial matches using the Section 10.2 rule."""
+    blocked = list(exclude_spans)
+    ranked = sorted(
+        partials,
+        key=lambda item: (-item.ngram_hits, -(item.end - item.start), item.start),
+    )
+    accepted: list[Any] = []
+    for partial in ranked:
+        if any(
+            partial.start < end and partial.end > start for start, end in blocked
+        ):
+            continue
+        blocked.append((partial.start, partial.end))
+        accepted.append(partial)
+    accepted.sort(key=lambda item: (item.start, item.end, item.secret_sha256))
+    return accepted
 
 
 def offset_to_position(text: str, offset: int, first_line: int = 1) -> tuple[int, int]:
@@ -243,8 +271,13 @@ def build_findings(
     range_spec: str | None = None,
     log_arg: str | None = None,
     workspace_root: Path | str | None = None,
+    include_entropy: bool = True,
 ) -> list[ForensicFinding]:
-    """Assemble exact, unmatched, and partial findings for one scan unit."""
+    """Assemble exact, unmatched, and partial findings for one scan unit.
+
+    Set ``include_entropy`` to false to skip entropy findings while still
+    scanning signatures, generic assignments, decoders, URLs, and provenance.
+    """
     if not text:
         return []
 
@@ -254,7 +287,7 @@ def build_findings(
             return max(1, int(line)), max(1, int(destination_column))
         return offset_to_position(text, offset, first_line)
 
-    candidates = detector.detect(text)
+    candidates = detector.detect(text, include_entropy=include_entropy)
     items: list[tuple[int, int, str, ForensicFinding]] = []
     for candidate in candidates:
         sha = secret_sha256(candidate.raw)
@@ -294,19 +327,7 @@ def build_findings(
     if memory is not None:
         exclude = [(candidate.start, candidate.end) for candidate in candidates]
         partials = memory.match_partial(text, exclude_spans=exclude)
-        ranked = sorted(
-            partials, key=lambda item: (-item.ngram_hits, -(item.end - item.start), item.start)
-        )
-        accepted: list[Any] = []
-        for partial in ranked:
-            if any(
-                partial.start < other.end and partial.end > other.start
-                for other in accepted
-            ):
-                continue
-            accepted.append(partial)
-        accepted.sort(key=lambda item: (item.start, item.end, item.secret_sha256))
-        for partial in accepted:
+        for partial in select_partial_matches(partials, exclude_spans=exclude):
             origins = attach_file_access(
                 [entry_to_origin(entry) for entry in partial.entries],
                 memory,

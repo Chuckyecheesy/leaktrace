@@ -27,12 +27,18 @@ from .config import (
 )
 from .detector import Detector
 from .errors import LeakBlockedError, LeakTraceError
-from .forensics import build_findings, normalize_workspace_path
+from .forensics import (
+    MAX_JSON_STRING_CHARS,
+    MAX_VALUE_DEPTH,
+    build_findings,
+    normalize_workspace_path,
+    select_partial_matches,
+)
 from .guard import extract_value_fields
 from .indexers.claude_indexer import is_sensitive_path, sanitize_session_key
 from .indexers.env_indexer import EnvIndexer
 from .memory_store import ProvenanceMemory, secret_sha256
-from .models import SourceType
+from .models import ForensicFinding, SourceType
 
 __all__ = [
     "ClaudeHookEvent",
@@ -94,6 +100,7 @@ _PATH_FIELD_RE = re.compile(
 )
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_PATH_SEPARATOR_RE = re.compile(r"[/\\]+")
 _HOOK_EVENTS = {"pre-tool-use": "PreToolUse", "post-tool-use": "PostToolUse"}
 
 
@@ -145,6 +152,142 @@ def _is_local_path_metadata(text: str) -> bool:
     if "://" in value or _URI_SCHEME_RE.match(value):
         return False
     return "/" in value or "\\" in value or value.startswith(("~", "."))
+
+
+def _is_entropy_exempt_path_field(
+    path: str, text: str, *, local_file_tool: bool
+) -> bool:
+    return (
+        local_file_tool
+        and bool(_PATH_FIELD_RE.search(path))
+        and _is_local_path_metadata(text)
+    )
+
+
+def _path_segments(text: str) -> list[str]:
+    return [segment for segment in _PATH_SEPARATOR_RE.split(text) if segment]
+
+
+def _finding_key(finding: ForensicFinding) -> tuple[Any, ...]:
+    return (
+        finding.secret_type,
+        finding.masked_value,
+        _plain(finding.match_kind),
+        finding.detector,
+        tuple(
+            (_plain(origin.source_type), origin.source_location, origin.session_id)
+            for origin in finding.origins
+        ),
+    )
+
+
+def _mask_text(
+    text: str, *, detector: Detector, memory: ProvenanceMemory
+) -> tuple[str, bool]:
+    if not text:
+        return text, False
+    candidates = detector.detect(text)
+    spans: list[tuple[int, int, str]] = [
+        (candidate.start, candidate.end, candidate.masked_preview)
+        for candidate in candidates
+    ]
+    accepted = [(candidate.start, candidate.end) for candidate in candidates]
+    partials = select_partial_matches(
+        memory.match_partial(text, exclude_spans=accepted),
+        exclude_spans=accepted,
+    )
+    spans.extend(
+        (partial.start, partial.end, partial.masked_preview)
+        for partial in partials
+    )
+    if not spans:
+        return text, False
+    spans.sort(key=lambda item: (item[0], item[1]))
+    parts: list[str] = []
+    last = 0
+    changed = False
+    for start, end, mask in spans:
+        if start < last or start < 0 or end > len(text) or end <= start:
+            continue
+        parts.append(text[last:start])
+        parts.append(mask)
+        last = end
+        changed = True
+    if not changed:
+        return text, False
+    parts.append(text[last:])
+    return "".join(parts), True
+
+
+def _mask_string(
+    value: str, *, detector: Detector, memory: ProvenanceMemory, depth: int
+) -> tuple[str, bool]:
+    direct, direct_changed = _mask_text(value, detector=detector, memory=memory)
+    stripped = value.lstrip()
+    if not stripped or stripped[0] not in "{[":
+        return direct, direct_changed
+    if len(value) > MAX_JSON_STRING_CHARS:
+        raise LeakTraceError("Cannot mask tool result")
+    try:
+        decoded = json.loads(value)
+    except RecursionError as exc:
+        raise LeakTraceError("Cannot mask tool result") from exc
+    except (json.JSONDecodeError, ValueError):
+        return direct, direct_changed
+    if not isinstance(decoded, (dict, list)):
+        return direct, direct_changed
+    nested, nested_changed = _mask_result_value(
+        decoded, detector=detector, memory=memory, depth=depth + 1
+    )
+    if not nested_changed:
+        return direct, direct_changed
+    try:
+        return (
+            json.dumps(nested, ensure_ascii=False, separators=(",", ":")),
+            True,
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise LeakTraceError("Cannot mask tool result") from exc
+
+
+def _mask_result_value(
+    value: Any, *, detector: Detector, memory: ProvenanceMemory, depth: int
+) -> tuple[Any, bool]:
+    if depth > MAX_VALUE_DEPTH:
+        raise LeakTraceError("Cannot mask tool result")
+    if isinstance(value, str):
+        return _mask_string(value, detector=detector, memory=memory, depth=depth)
+    if isinstance(value, dict):
+        changed = False
+        items: list[tuple[Any, Any]] = []
+        for key, item in value.items():
+            if isinstance(key, str):
+                masked_key, key_changed = _mask_string(
+                    key, detector=detector, memory=memory, depth=depth
+                )
+            else:
+                masked_key, key_changed = key, False
+            masked_item, item_changed = _mask_result_value(
+                item, detector=detector, memory=memory, depth=depth + 1
+            )
+            changed = changed or key_changed or item_changed
+            items.append((masked_key, masked_item))
+        if not changed:
+            return value, False
+        return dict(items), True
+    if isinstance(value, (list, tuple)):
+        changed = False
+        items = []
+        for item in value:
+            masked_item, item_changed = _mask_result_value(
+                item, detector=detector, memory=memory, depth=depth + 1
+            )
+            changed = changed or item_changed
+            items.append(masked_item)
+        if not changed:
+            return value, False
+        return (tuple(items) if isinstance(value, tuple) else items), True
+    return value, False
 
 
 def _iter_path_values(arguments: Any) -> list[str]:
@@ -310,19 +453,18 @@ class ToolGuard:
         safe_tool = _safe_label(tool_name, "tool")
         destination = f"tool:{self.source}:{safe_tool}"
         fields = extract_value_fields(arguments, "arguments") if arguments is not None else []
-        if _is_local_file_tool(tool_name):
-            fields = [
-                (path, text)
-                for path, text in fields
-                if not (
-                    _PATH_FIELD_RE.search(path) and _is_local_path_metadata(text)
-                )
-            ]
-        findings = []
+        local_file_tool = _is_local_file_tool(tool_name)
+        findings: list[ForensicFinding] = []
         for path, text in fields:
-            findings.extend(
-                build_findings(
-                    text,
+            entropy_exempt = _is_entropy_exempt_path_field(
+                path, text, local_file_tool=local_file_tool
+            )
+
+            def _assemble(
+                source_text: str, include_entropy: bool
+            ) -> list[ForensicFinding]:
+                return build_findings(
+                    source_text,
                     detector=resolved.detector,
                     memory=resolved.memory,
                     destination_file=destination,
@@ -332,8 +474,20 @@ class ToolGuard:
                     context=f"tool:{path}",
                     mode="guard",
                     workspace_root=resolved.workspace_root,
+                    include_entropy=include_entropy,
                 )
-            )
+
+            field_findings = _assemble(text, not entropy_exempt)
+            if entropy_exempt:
+                seen = {_finding_key(finding) for finding in field_findings}
+                for segment in _path_segments(text):
+                    for finding in _assemble(segment, include_entropy=False):
+                        key = _finding_key(finding)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        field_findings.append(finding)
+            findings.extend(field_findings)
         if findings:
             raise LeakBlockedError(findings, reason=_BLOCKED_REASON)
 
@@ -395,6 +549,13 @@ class ToolGuard:
                     session_id=effective_session,
                     ttl_days=resolved.config.memory.ttl_days,
                 )
+
+    def mask_tool_result(self, result: Any) -> tuple[Any, bool]:
+        """Return ``(masked_result, changed)`` with detected secrets masked."""
+        resolved = self._ensure_resolved()
+        return _mask_result_value(
+            result, detector=resolved.detector, memory=resolved.memory, depth=0
+        )
 
 
 # ------------------------------------------------------------- Claude hooks

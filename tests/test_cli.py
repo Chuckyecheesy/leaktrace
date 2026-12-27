@@ -100,6 +100,7 @@ def test_help_lists_exactly_five_commands(tmp_path, monkeypatch):
     mcp_help = _invoke(["mcp-guard", "--help"])
     assert mcp_help.exit_code == 0
     assert "MCP" in mcp_help.stdout
+    assert "--mask-results" in mcp_help.stdout
 
 
 def test_usage_errors_exit_two(tmp_path, monkeypatch):

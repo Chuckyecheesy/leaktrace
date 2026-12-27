@@ -757,7 +757,14 @@ def agent_hook_command(
     "mcp-guard",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
 )
-def mcp_guard_command(ctx: typer.Context) -> None:
+def mcp_guard_command(
+    ctx: typer.Context,
+    mask_results: bool = typer.Option(
+        False,
+        "--mask-results",
+        help="Mask detected secrets in MCP tool results before forwarding.",
+    ),
+) -> None:
     """Run an MCP stdio server behind the live tool guard."""
     argv = list(ctx.args)
     if argv and argv[0] == (ctx.info_name or "mcp-guard"):
@@ -766,4 +773,4 @@ def mcp_guard_command(ctx: typer.Context) -> None:
         argv = argv[1:]
     if not argv:
         _usage_error("mcp-guard requires a server command after --.")
-    _execute(lambda: run_mcp_proxy(argv))
+    _execute(lambda: run_mcp_proxy(argv, mask_results=mask_results))

@@ -232,6 +232,43 @@ def test_build_findings_partial_match(memory):
     assert "leaktrace scan --log log.txt" in finding.remediation
 
 
+def test_build_findings_include_entropy_false_keeps_signatures_and_provenance(memory):
+    text = f"/tmp/{LONG_SECRET}/notes.txt"
+    assert build_findings(
+        text,
+        detector=Detector(),
+        memory=None,
+        destination_file="app.py",
+    )
+    assert (
+        build_findings(
+            text,
+            detector=Detector(),
+            memory=None,
+            destination_file="app.py",
+            include_entropy=False,
+        )
+        == []
+    )
+
+    memory.record(KEY, "OPENAI_API_KEY", "ENV_FILE", ".env:3")
+    memory.record(LONG_SECRET, "GENERIC_SECRET", "ENV_FILE", ".env:4")
+    findings = build_findings(
+        f"/tmp/{KEY}/{LONG_SECRET}/notes.txt",
+        detector=Detector(),
+        memory=memory,
+        destination_file="app.py",
+        include_entropy=False,
+    )
+    assert sorted((f.secret_type, f.match_kind) for f in findings) == [
+        ("GENERIC_SECRET", MatchKind.PARTIAL),
+        ("OPENAI_API_KEY", MatchKind.EXACT),
+    ]
+    assert all(f.remediation for f in findings)
+    assert KEY not in str(findings)
+    assert LONG_SECRET not in str(findings)
+
+
 def test_build_findings_fixed_destination_and_context(memory):
     memory.record(KEY, "OPENAI_API_KEY", "ENV_FILE", ".env:3")
     findings = build_findings(

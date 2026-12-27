@@ -3,8 +3,10 @@
 The proxy forwards newline-delimited JSON-RPC 2.0 between an MCP client and a
 child MCP server. Client ``tools/call`` arguments are checked by ``ToolGuard``
 before forwarding; tool results are observed after the server responds and are
-replaced with a generic error if observation fails. Only protocol bytes go to
-stdout; the proxy never prints user-facing output and never stores raw values.
+replaced with a generic error if observation fails. When result masking is
+enabled, detected secrets are masked before forwarding and uninspectable server
+lines fail closed. Only protocol bytes go to stdout; the proxy never prints
+user-facing output and never stores raw values.
 """
 
 from __future__ import annotations
@@ -71,11 +73,14 @@ class _Proxy:
         proc: subprocess.Popen[bytes],
         client_in: BinaryIO,
         client_out: BinaryIO,
+        *,
+        mask_results: bool = False,
     ) -> None:
         self.guard = guard
         self.proc = proc
         self.client_in = client_in
         self.client_out = client_out
+        self.mask_results = bool(mask_results)
         self._pending: dict[str, tuple[str, Any]] = {}
         self._pending_lock = threading.Lock()
         self._out_lock = threading.Lock()
@@ -208,32 +213,61 @@ class _Proxy:
         try:
             message = json.loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+            if self.mask_results:
+                self._send_error(None, _INTERNAL_CODE, "leaktrace tool guard error")
+                return None
             return raw_line
         if not isinstance(message, dict):
+            if self.mask_results:
+                self._send_error(None, _INTERNAL_CODE, "leaktrace tool guard error")
+                return None
             return raw_line
         if "method" in message or "id" not in message:
             return raw_line
         key = _id_key(message.get("id"))
         with self._pending_lock:
             pending = self._pending.pop(key, None)
-        if pending is None:
+        if pending is None and not self.mask_results:
             return raw_line
-        if "error" in message or "result" not in message:
-            return raw_line
-        tool_name, arguments = pending
         request_id = message.get("id")
+        has_result = "result" in message and "error" not in message
+        has_error = "error" in message and "result" not in message
+        if not has_result and not has_error:
+            if self.mask_results:
+                self._send_error(
+                    request_id, _INTERNAL_CODE, "leaktrace tool guard error"
+                )
+                return None
+            return raw_line
+        payload_key = "result" if has_result else "error"
         try:
-            self.guard.observe_tool_result(
-                tool_name,
-                arguments,
-                message["result"],
-                call_id=_call_id_from_request_id(request_id),
-                cwd=None,
-            )
+            if pending is not None and has_result:
+                tool_name, arguments = pending
+                self.guard.observe_tool_result(
+                    tool_name,
+                    arguments,
+                    message["result"],
+                    call_id=_call_id_from_request_id(request_id),
+                    cwd=None,
+                )
+            if self.mask_results:
+                masked_payload, changed = self.guard.mask_tool_result(
+                    message[payload_key]
+                )
+            else:
+                masked_payload, changed = message[payload_key], False
         except Exception:
             self._send_error(request_id, _INTERNAL_CODE, "leaktrace tool guard error")
             return None
-        return raw_line
+        if not changed:
+            return raw_line
+        updated = dict(message)
+        updated[payload_key] = masked_payload
+        try:
+            return _encode_message(updated)
+        except (TypeError, ValueError, RecursionError):
+            self._send_error(request_id, _INTERNAL_CODE, "leaktrace tool guard error")
+            return None
 
     def pump_server(self) -> None:
         if self.proc.stdout is None:
@@ -310,6 +344,7 @@ def run_mcp_proxy(
     argv: Sequence[str],
     *,
     root: str | Path | None = None,
+    mask_results: bool = False,
 ) -> int:
     """Run ``argv`` behind the live tool guard and return its exit code."""
     command = [str(part) for part in argv]
@@ -329,7 +364,13 @@ def run_mcp_proxy(
             raise LeakTraceError(
                 f"Cannot start MCP server: {type(exc).__name__}"
             ) from exc
-        proxy = _Proxy(guard, proc, sys.stdin.buffer, sys.stdout.buffer)
+        proxy = _Proxy(
+            guard,
+            proc,
+            sys.stdin.buffer,
+            sys.stdout.buffer,
+            mask_results=mask_results,
+        )
         client_thread = threading.Thread(
             target=proxy.pump_client,
             name="leaktrace-mcp-client",

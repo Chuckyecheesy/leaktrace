@@ -29,7 +29,13 @@ from .config import (
 )
 from .detector import Detector
 from .errors import ConfigError, LeakBlockedError, SemanticUnavailableError
-from .forensics import build_findings, probe_semantic, semantic_findings_for_text
+from .forensics import (
+    MAX_JSON_STRING_CHARS,
+    MAX_VALUE_DEPTH,
+    build_findings,
+    probe_semantic,
+    semantic_findings_for_text,
+)
 from .indexers.env_indexer import EnvIndexer
 from .memory_store import ProvenanceMemory, secret_sha256
 from .models import ForensicFinding, SourceType
@@ -51,8 +57,6 @@ _ALLOWED_SOURCE_TYPES = {
     SourceType.TOOL_CALL.value,
 }
 _MAX_SESSION_ID = 128
-_MAX_DEPTH = 32
-_MAX_JSON_STRING_CHARS = 2_000_000
 _OUTBOUND_REASON = "Outbound leak blocked"
 _INBOUND_REASON = "Inbound prompt injection blocked"
 _INJECTION_TYPE = "PROMPT_INJECTION"
@@ -87,7 +91,7 @@ def _walk_text(
     depth: int,
     visited: set[int],
 ) -> Iterable[tuple[str, str]]:
-    if depth > _MAX_DEPTH:
+    if depth > MAX_VALUE_DEPTH:
         return
     if isinstance(value, str):
         if value:
@@ -124,7 +128,7 @@ def _walk_text(
 def _walk_json_string(
     value: str, path: str, *, depth: int, visited: set[int]
 ) -> Iterable[tuple[str, str]]:
-    if depth >= _MAX_DEPTH or len(value) > _MAX_JSON_STRING_CHARS:
+    if depth >= MAX_VALUE_DEPTH or len(value) > MAX_JSON_STRING_CHARS:
         return
     stripped = value.lstrip()
     if not stripped or stripped[0] not in "{[":

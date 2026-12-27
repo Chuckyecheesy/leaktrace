@@ -36,6 +36,7 @@ leaktrace scan --ci --range origin/main..HEAD
 leaktrace scan --log ./logs    # scan one log file or a directory recursively
 leaktrace agent-hook claude pre-tool-use   # Claude Code hook handler (JSON on stdin)
 leaktrace mcp-guard -- <mcp-server-command> [args...]   # guarded MCP stdio proxy
+leaktrace mcp-guard --mask-results -- <mcp-server-command> [args...]   # opt-in masked results
 ```
 
 Exit codes:
@@ -195,12 +196,15 @@ memory and masking rules as `@trace_guard` and never calls Ollama.
   shorter fragments or spread across separate fields can evade partial
   matching. For a fixed list of exact local-file tool names (such as `Read`,
   `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `read_file`, `write_file`,
-  `view_file`, and `get_file_contents`), path-named fields such as `file_path`, `path`, and
-  `paths` are skipped only when the value is a single local path with no URL
-  scheme or whitespace, so a long temporary path is not mistaken for a
-  high-entropy secret. URL values in path fields, secret strings in path
-  fields, and all fields of web or shell tools (including names such as
-  `read_url` and `read_page`) are scanned in full.
+  `view_file`, and `get_file_contents`), path-named fields such as `file_path`,
+  `path`, and `paths` are exempt from entropy findings only when the value is a
+  single local path with no URL scheme or whitespace, so a long temporary path
+  is not mistaken for a high-entropy secret. Path tokens are still checked for
+  known signatures (including encoded known signatures inside path segments,
+  for example a secret placed in a file name) and for exact or partial
+  provenance matches. URL values in path fields, secret strings in
+  path fields, and all fields of web or shell tools (including names such as
+  `read_url` and `read_page`) are scanned with entropy enabled.
 - **Tool results are inbound.** Results are never blocked. Detected secrets
   in results are stored as `TOOL_CALL` provenance (hashes and masks only), and
   sensitive file reads/writes (`Read`, `Write`, `Edit`, `MultiEdit`,
@@ -269,6 +273,17 @@ Put `leaktrace mcp-guard --` in front of an MCP stdio server command:
   forwarded. If observation fails, the result is replaced with a generic
   `-32603` error. Sensitive file reads/writes record access events and the
   detected secrets in results become `TOOL_CALL` provenance.
+- `--mask-results` is opt-in and off by default; put it before `--`. With it,
+  a server response's `result` or `error` payload is masked before forwarding;
+  when a response matches a remembered tool call, provenance and access
+  metadata are observed first. Detected secrets and provenance matches are
+  replaced with masked previews. Nested objects, lists, mapping keys, and
+  JSON-encoded strings (including escape-encoded secrets) are masked. Valid
+  results are not blocked, and clean payloads are forwarded unchanged. If
+  observation or masking fails, a result is nested deeper than 32 levels, a
+  JSON-looking string exceeds 2,000,000 characters, or the server sends a
+  malformed line, batch array, or mixed `result`/`error` response, the proxy
+  fails closed with a generic `-32603` error and does not forward raw content.
 - Other requests, notifications, and server-initiated messages pass through
   unchanged. Malformed JSON, invalid UTF-8, oversize lines, JSON scalars, and
   client batch arrays are rejected without forwarding. Lines are limited to
@@ -283,9 +298,15 @@ does not redact or rewrite arguments, does not block reading sensitive files,
 and depends on detector coverage for secrets returned from non-`.env` files.
 Each argument string is scanned separately, so a known secret split into
 fragments shorter than the n-gram size or across separate fields is not
-matched partially. Claude Code hooks need manual configuration and `leaktrace`
-on `PATH`; `mcp-guard` covers stdio MCP servers only, not HTTP/SSE transports
-or non-`tools/call` traffic, and rejects client batch arrays rather than
+matched partially. MCP result masking is opt-in, covers stdio server `result`
+or `error` payloads, and relies on the same detector and provenance coverage;
+short or unrecognised secrets below the n-gram threshold can pass. In mask
+mode, malformed server lines, batch arrays, mixed `result`/`error` responses,
+over-depth results, and over-cap JSON-looking strings fail closed. It does
+not mask server-initiated notifications/requests or Claude Code hook tool
+responses. Claude Code hooks need manual configuration and `leaktrace` on
+`PATH`; `mcp-guard` covers stdio MCP servers only, not HTTP/SSE transports or
+non-`tools/call` traffic, and rejects client batch arrays rather than
 inspecting them.
 
 ## Optional local Ollama semantic layer
@@ -398,13 +419,23 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   direct network calls made by a tool after it starts, or tool calls sent
   outside the supported hook/MCP entry points. Tool results and `.env`
   auto-indexing can put secrets into provenance memory, but only as hashes,
-  masks, and metadata; raw values remain in the agent/tool process memory and
-  in whatever context the agent keeps. Hook fields are trusted for tool name,
+  masks, and metadata. By default raw values remain in the agent/tool process
+  memory and in whatever context the agent keeps. With `--mask-results`, the
+  MCP proxy observes provenance first when a tool-call response matches, masks
+  detected secrets in server result or error payloads before forwarding, and
+  fails closed on malformed lines, batch arrays, mixed result/error responses,
+  over-depth containers, over-cap JSON-looking strings, and masking or
+  encoding errors. Detected raw values therefore do not enter the agent
+  context through masked response payloads. Masking is off by default and is
+  bounded by detector coverage and provenance n-gram matching;
+  server-initiated requests/notifications, the child's stderr, and the
+  agent's own logs are outside its scope. Hook fields are trusted for tool name,
   input, result, and cwd but never printed, and pre-tool-use errors fail
   closed. The MCP proxy supports stdio JSON-RPC `tools/call` only, keeps
   allowed call arguments briefly in process memory until the matching response
-  arrives, and replaces results with a generic error if result observation
-  fails. Agent logs and MCP server stderr are outside leaktrace's control.
+  arrives, and replaces results with a generic error if result observation or
+  opt-in masking fails. Agent logs and MCP server stderr are outside
+  leaktrace's control.
 - **Known v0.1 limitations.** Inbound guard traffic is indexed and allowed.
   `block_outbound=false` bypasses outbound checks by design. Windowed
   streaming can release a prefix of a secret longer than the holdback.
@@ -415,11 +446,18 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   live tool guard blocks only secret values in tool-call arguments; it does
   not redact or rewrite arguments, does not block reading sensitive files,
   has no semantic layer, and depends on detector coverage for secrets returned
-  from non-`.env` files. Arguments are scanned per field, so a known secret
-  split into fragments shorter than the n-gram size or across separate fields
-  can evade partial matching. Claude Code hooks need manual configuration and
-  `leaktrace` on `PATH`; `mcp-guard` covers stdio MCP servers only, not
-  HTTP/SSE transports or non-`tools/call` traffic.
+  from non-`.env` files. Opt-in MCP result masking is off by default, covers
+  stdio server `result`/`error` payloads, and relies on the same detector and
+  provenance coverage (short or unrecognised secrets below the n-gram
+  threshold can pass). In mask mode, malformed server lines, batch arrays,
+  mixed `result`/`error` responses, over-depth results, and over-cap
+  JSON-looking strings fail closed. It does not mask server-initiated
+  notifications/requests or Claude Code hook tool responses. Arguments are
+  scanned per field, so a known secret split into fragments shorter than the
+  n-gram size or across separate fields can evade partial matching. Claude
+  Code hooks need manual configuration and `leaktrace` on `PATH`; `mcp-guard`
+  covers stdio MCP servers only, not HTTP/SSE transports or non-`tools/call`
+  traffic.
 - **Resource bounds.** Decode depth/attempt budgets, URL-value budget,
   Base64 blob cap, env file size cap, Claude file size and file count caps,
   log size cap, 12,000-character semantic blocks, hook stdin cap (10,000,000

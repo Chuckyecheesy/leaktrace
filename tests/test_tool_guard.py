@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -35,6 +36,8 @@ KEY = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
 KEY2 = "sk-proj-" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6"
 LONG_SECRET = "Zt9Qw3Er8Ty2Ui7Op4As6Df1Gh5Jk0LmNp2Rs5Tu8VwXa7Bc"
 MASKED = KEY[:4] + "****" + KEY[-4:]
+MASKED2 = KEY2[:4] + "****" + KEY2[-4:]
+LONG_MASK = LONG_SECRET[:4] + "****" + LONG_SECRET[-4:]
 
 runner = CliRunner()
 ENV = {"COLUMNS": "240", "NO_COLOR": "1"}
@@ -222,6 +225,118 @@ def test_check_tool_call_path_metadata_exemption_is_narrow(tmp_path, memory):
     ):
         with pytest.raises(LeakBlockedError):
             guard.check_tool_call(tool_name, arguments)
+
+
+def test_check_tool_call_path_tokens_still_block_known_signatures(tmp_path, memory):
+    guard = ToolGuard(
+        source="mcp",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    cases = (
+        ("Write", "file_path", f"/tmp/{KEY}/notes.txt"),
+        ("Read", "file_path", f"./{KEY}/src/app.py"),
+        ("mcp__fs__read_file", "path", f"~/projects/{KEY}/app.py"),
+        ("NotebookEdit", "notebook_path", f"/tmp/{KEY}.ipynb"),
+    )
+    for tool_name, key, secret_path in cases:
+        arguments: dict[str, Any] = {key: secret_path}
+        if tool_name == "NotebookEdit":
+            arguments["new_source"] = "x = 1"
+        with pytest.raises(LeakBlockedError) as caught:
+            guard.check_tool_call(tool_name, arguments)
+        error = caught.value
+        assert len(error.findings) == 1
+        finding = error.findings[0]
+        assert finding.secret_type == "OPENAI_API_KEY"
+        assert finding.detector == "regex"
+        assert finding.masked_value == MASKED
+        assert finding.match_kind == MatchKind.UNMATCHED
+        assert finding.context.startswith("tool:arguments")
+        assert KEY not in finding.context
+        assert KEY not in str(error)
+        assert KEY not in repr(error)
+
+    with pytest.raises(LeakBlockedError) as paths_error:
+        guard.check_tool_call(
+            "Read", {"paths": [f"/tmp/{KEY}/a.txt", "/tmp/safe/b.txt"]}
+        )
+    assert len(paths_error.value.findings) == 1
+    assert paths_error.value.findings[0].context == 'tool:arguments["paths"][0]'
+
+    with pytest.raises(LeakBlockedError) as generic_error:
+        guard.check_tool_call("Write", {"file_path": "/tmp/token=abc123XYZ789/out.txt"})
+    assert generic_error.value.findings[0].secret_type == "GENERIC_SECRET"
+
+    encoded_key = base64.urlsafe_b64encode(KEY.encode("utf-8")).decode("ascii")
+    with pytest.raises(LeakBlockedError) as encoded_error:
+        guard.check_tool_call("Write", {"file_path": f"/tmp/{encoded_key}/notes.txt"})
+    assert len(encoded_error.value.findings) == 1
+    encoded_finding = encoded_error.value.findings[0]
+    assert encoded_finding.secret_type == "OPENAI_API_KEY"
+    assert encoded_finding.detector == "base64"
+    assert encoded_finding.masked_value == MASKED
+    assert encoded_finding.match_kind == MatchKind.UNMATCHED
+    assert KEY not in str(encoded_error.value)
+    assert KEY not in repr(encoded_error.value)
+
+    # Entropy-only path tokens stay allowed when no signature or provenance matches.
+    assert guard.check_tool_call("Write", {"file_path": f"/tmp/{LONG_SECRET}/notes.txt"}) is None
+    # Non-path fields of local-file tools still use entropy detection.
+    with pytest.raises(LeakBlockedError) as content_error:
+        guard.check_tool_call(
+            "Write", {"file_path": "/tmp/clean/notes.txt", "content": LONG_SECRET}
+        )
+    assert content_error.value.findings[0].secret_type == "HIGH_ENTROPY_SECRET"
+    assert LONG_SECRET not in str(content_error.value)
+    assert LONG_SECRET not in repr(content_error.value)
+
+
+def test_check_tool_call_path_tokens_still_block_provenance_matches(tmp_path, memory):
+    memory.record(LONG_SECRET, "GENERIC_SECRET", "ENV_FILE", ".env:1")
+    memory.record(KEY, "OPENAI_API_KEY", "ENV_FILE", ".env:2")
+    guard = ToolGuard(
+        source="claude-code",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    with pytest.raises(LeakBlockedError) as caught:
+        guard.check_tool_call("Read", {"file_path": f"/tmp/{LONG_SECRET}/src/app.py"})
+    finding = caught.value.findings[0]
+    assert finding.match_kind == MatchKind.PARTIAL
+    assert finding.detector == "memory"
+    assert finding.secret_type == "GENERIC_SECRET"
+    assert finding.masked_value == LONG_SECRET[:4] + "****" + LONG_SECRET[-4:]
+    assert finding.context == 'tool:arguments["file_path"]'
+    assert [origin.source_location for origin in finding.origins] == [".env:1"]
+    assert LONG_SECRET not in str(caught.value)
+    assert LONG_SECRET not in repr(caught.value)
+
+    with pytest.raises(LeakBlockedError) as fragment:
+        guard.check_tool_call(
+            "mcp__fs__write_file", {"path": f"./{LONG_SECRET[4:16]}/out.txt"}
+        )
+    assert fragment.value.findings[0].match_kind == MatchKind.PARTIAL
+    assert fragment.value.findings[0].origins[0].source_location == ".env:1"
+
+    with pytest.raises(LeakBlockedError) as known:
+        guard.check_tool_call("Write", {"file_path": f"/tmp/{KEY}/dump.txt"})
+    known_finding = known.value.findings[0]
+    assert known_finding.match_kind == MatchKind.EXACT
+    assert known_finding.secret_type == "OPENAI_API_KEY"
+    assert known_finding.masked_value == MASKED
+    assert known_finding.origins[0].source_location == ".env:2"
+    assert KEY not in str(known.value)
+
+    # A fragment below the partial-match threshold in a path token does not block.
+    assert (
+        guard.check_tool_call("Read", {"file_path": f"/tmp/{LONG_SECRET[:8]}/app.py"})
+        is None
+    )
 
 
 def test_observe_tool_result_indexes_sensitive_read_and_attaches_access(tmp_path, memory):
@@ -769,6 +884,52 @@ def test_agent_hook_cli_blocks_and_keeps_lineage_without_raw_output(tmp_path, mo
     assert "Hook input tool_use_id must be a string" in invalid_post_err
 
 
+def test_agent_hook_cli_blocks_secret_in_local_file_path(tmp_path, monkeypatch):
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    env = {"LEAKTRACE_DB_PATH": str(tmp_path / "hook.db")}
+
+    blocked = _invoke(
+        ["agent-hook", "claude", "pre-tool-use"],
+        env=env,
+        input=json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": f"/tmp/{KEY}/notes.txt", "content": "x"},
+                "cwd": str(workspace),
+            }
+        ),
+    )
+    assert blocked.exit_code == 2
+    assert blocked.stdout == ""
+    err = getattr(blocked, "stderr", "")
+    assert "LeakBlockedError" in err
+    assert MASKED in err
+    assert "tool:claude-code:Write:1" in err
+    assert KEY not in err
+
+    clean = _invoke(
+        ["agent-hook", "claude", "pre-tool-use"],
+        env=env,
+        input=json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": f"/tmp/{LONG_SECRET}/notes.txt",
+                    "content": "x",
+                },
+                "cwd": str(workspace),
+            }
+        ),
+    )
+    assert clean.exit_code == 0
+    assert clean.stdout == ""
+    assert getattr(clean, "stderr", "") == ""
+
+
 def test_agent_hook_cli_usage_errors(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for args in (
@@ -1217,6 +1378,420 @@ def test_mcp_guard_missing_command_and_spawn_failure(tmp_path):
     usage = _invoke(["mcp-guard"])
     assert usage.exit_code == 2
     assert usage.stdout == ""
+    masked_usage = _invoke(["mcp-guard", "--mask-results"])
+    assert masked_usage.exit_code == 2
+    assert masked_usage.stdout == ""
+
+
+def test_mask_tool_result_masks_detected_json_and_provenance_without_mutation(
+    tmp_path, memory
+):
+    memory.record(LONG_SECRET, "GENERIC_SECRET", "ENV_FILE", ".env:1")
+    guard = ToolGuard(
+        source="mcp",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    encoded_key = base64.urlsafe_b64encode(KEY.encode("utf-8")).decode("ascii")
+    escaped_key = "".join(f"\\u{ord(char):04x}" for char in KEY2)
+    generic_value = "correct-horse-battery-9981"
+    value = {
+        "content": [
+            {"type": "text", "text": f"OPENAI_API_KEY={KEY}"},
+            {"type": "text", "text": f"encoded: {encoded_key}"},
+        ],
+        "partial": f"fragment={LONG_SECRET[4:16]}",
+        "nested": '{"note":"' + escaped_key + '"}',
+        "assignment": json.dumps(
+            {"text": f"password={generic_value}", "note": KEY2}
+        ),
+        f"leak {KEY2}": "value",
+        "clean": 7,
+    }
+    snapshot = json.loads(json.dumps(value))
+
+    masked, changed = guard.mask_tool_result(value)
+
+    assert changed is True
+    assert value == snapshot
+    rendered = json.dumps(masked)
+    for raw in (KEY, KEY2, encoded_key, LONG_SECRET[4:16], generic_value):
+        assert raw not in rendered
+    assert masked["content"][0]["text"] == f"OPENAI_API_KEY={MASKED}"
+    assert masked["content"][1]["text"] == f"encoded: {MASKED}"
+    assert masked["partial"] == f"fragment={LONG_MASK}"
+    assert json.loads(masked["nested"])["note"] == MASKED2
+    masked_assignment = json.loads(masked["assignment"])
+    assert masked_assignment["text"] == "password=corr****9981"
+    assert masked_assignment["note"] == MASKED2
+    assert f"leak {MASKED2}" in masked
+    assert masked["clean"] == 7
+
+    clean = {"content": [{"type": "text", "text": "clean"}]}
+    clean_masked, clean_changed = guard.mask_tool_result(clean)
+    assert clean_masked == clean
+    assert clean_changed is False
+
+
+def test_mask_tool_result_fails_closed_on_depth_and_json_limits(
+    tmp_path, memory, monkeypatch
+):
+    guard = ToolGuard(
+        source="mcp",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    boundary: Any = KEY
+    for _ in range(32):
+        boundary = {"nested": boundary}
+    masked_boundary, changed = guard.mask_tool_result(boundary)
+    assert changed is True
+    rendered = json.dumps(masked_boundary)
+    assert KEY not in rendered
+    assert MASKED in rendered
+
+    too_deep = {"nested": boundary}
+    with pytest.raises(LeakTraceError):
+        guard.mask_tool_result(too_deep)
+
+    monkeypatch.setattr("leaktrace.tool_guard.MAX_JSON_STRING_CHARS", 20)
+    with pytest.raises(LeakTraceError):
+        guard.mask_tool_result({"text": '{"note":"' + KEY + '"}'})
+
+
+def test_mcp_proxy_mask_results_masks_result_and_error_payloads(tmp_path, memory):
+    guard = ToolGuard(
+        source="mcp",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    proc = SimpleNamespace(stdin=io.BytesIO())
+    client_out = io.BytesIO()
+    proxy = _Proxy(
+        guard, proc, io.BytesIO(), client_out, mask_results=True
+    )
+    request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "call-mask",
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": {"path": str(tmp_path / "README.md")},
+            },
+        }
+    ).encode("utf-8")
+    assert proxy.process_client_line(request) == request
+    response = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "call-mask",
+            "result": {
+                "content": [
+                    {"type": "text", "text": f"OPENAI_API_KEY={KEY}"}
+                ],
+                "meta": {"items": [f"token {KEY2}"]},
+            },
+        }
+    ).encode("utf-8")
+
+    outgoing = proxy.process_server_line(response)
+
+    assert outgoing is not None
+    line = outgoing.decode("utf-8")
+    assert KEY not in line
+    assert KEY2 not in line
+    assert MASKED in line
+    assert MASKED2 in line
+    parsed = json.loads(line)
+    assert parsed["jsonrpc"] == "2.0"
+    assert parsed["id"] == "call-mask"
+    assert parsed["result"]["content"][0]["text"] == f"OPENAI_API_KEY={MASKED}"
+    assert parsed["result"]["meta"]["items"] == [f"token {MASKED2}"]
+    entries = memory.lookup_exact(KEY)
+    assert len(entries) == 1
+    assert entries[0].source_location == "tool:mcp:read_file:call-mask"
+    assert memory.lookup_exact(KEY2)[0].source_location == (
+        "tool:mcp:read_file:call-mask"
+    )
+
+    clean_request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"path": "clean.txt"}},
+        }
+    ).encode("utf-8")
+    assert proxy.process_client_line(clean_request) == clean_request
+    clean_response = (
+        b'{ "jsonrpc" : "2.0" , "id" : 2 , "result" : { "content" : [ ] } }\n'
+    )
+    assert proxy.process_server_line(clean_response) == clean_response
+
+    error_request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "run_shell", "arguments": {"command": "x"}},
+        }
+    ).encode("utf-8")
+    assert proxy.process_client_line(error_request) == error_request
+    error_response = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "error": {"code": -32000, "message": f"server failed with {KEY}"},
+        }
+    ).encode("utf-8")
+    masked_error = proxy.process_server_line(error_response)
+    assert masked_error is not None
+    error_line = masked_error.decode("utf-8")
+    assert KEY not in error_line
+    assert MASKED in error_line
+    parsed_error = json.loads(error_line)
+    assert parsed_error["id"] == 3
+    assert parsed_error["error"]["message"] == f"server failed with {MASKED}"
+
+
+def test_mcp_proxy_mask_result_failure_fails_closed(tmp_path, memory, monkeypatch):
+    guard = ToolGuard(
+        source="mcp",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    proc = SimpleNamespace(stdin=io.BytesIO())
+    client_out = io.BytesIO()
+    proxy = _Proxy(
+        guard, proc, io.BytesIO(), client_out, mask_results=True
+    )
+    request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "call-fail",
+            "method": "tools/call",
+            "params": {"name": "read_file", "arguments": {"path": "x"}},
+        }
+    ).encode("utf-8")
+    assert proxy.process_client_line(request) == request
+
+    def broken_mask(_result):
+        raise RuntimeError(f"mask failure {KEY}")
+
+    monkeypatch.setattr(guard, "mask_tool_result", broken_mask)
+    response = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "call-fail",
+            "result": {"content": [{"type": "text", "text": KEY}]},
+        }
+    ).encode("utf-8")
+    assert proxy.process_server_line(response) is None
+    assert client_out.getvalue() == (
+        b'{"jsonrpc":"2.0","id":"call-fail","error":{"code":-32603,'
+        b'"message":"leaktrace tool guard error"}}\n'
+    )
+    assert KEY not in client_out.getvalue().decode("utf-8")
+
+
+def test_mcp_proxy_mask_results_handles_unmatched_and_uninspectable_lines(
+    tmp_path, memory
+):
+    guard = ToolGuard(
+        source="mcp",
+        config=make_config(),
+        memory=memory,
+        detector=Detector(),
+        root=tmp_path,
+    )
+    proc = SimpleNamespace(stdin=io.BytesIO())
+    client_out = io.BytesIO()
+    proxy = _Proxy(
+        guard, proc, io.BytesIO(), client_out, mask_results=True
+    )
+
+    def reset_client() -> None:
+        client_out.seek(0)
+        client_out.truncate(0)
+
+    malformed = b"not json " + KEY.encode("utf-8") + b"\n"
+    assert proxy.process_server_line(malformed) is None
+    malformed_output = client_out.getvalue().decode("utf-8")
+    assert KEY not in malformed_output
+    malformed_error = json.loads(malformed_output)
+    assert malformed_error["id"] is None
+    assert malformed_error["error"]["code"] == -32603
+
+    reset_client()
+    batch = json.dumps(
+        [{"jsonrpc": "2.0", "id": "b1", "result": {"text": KEY}}]
+    ).encode("utf-8")
+    assert proxy.process_server_line(batch) is None
+    batch_output = client_out.getvalue().decode("utf-8")
+    assert KEY not in batch_output
+    assert json.loads(batch_output)["error"]["code"] == -32603
+
+    reset_client()
+    mixed_request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "mixed",
+            "method": "tools/call",
+            "params": {"name": "run_shell", "arguments": {"command": "x"}},
+        }
+    ).encode("utf-8")
+    assert proxy.process_client_line(mixed_request) == mixed_request
+    mixed_response = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "mixed",
+            "result": {"text": KEY},
+            "error": {"code": -32000, "message": f"failed {KEY}"},
+        }
+    ).encode("utf-8")
+    assert proxy.process_server_line(mixed_response) is None
+    mixed_output = client_out.getvalue().decode("utf-8")
+    assert KEY not in mixed_output
+    mixed_error = json.loads(mixed_output)
+    assert mixed_error["id"] == "mixed"
+    assert mixed_error["error"]["code"] == -32603
+
+    reset_client()
+    unmatched = json.dumps(
+        {"jsonrpc": "2.0", "id": "unknown", "result": {"text": KEY}}
+    ).encode("utf-8")
+    unmatched_out = proxy.process_server_line(unmatched)
+    assert unmatched_out is not None
+    unmatched_line = unmatched_out.decode("utf-8")
+    assert KEY not in unmatched_line
+    assert MASKED in unmatched_line
+
+    reset_client()
+    deep_request = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "deep",
+            "method": "tools/call",
+            "params": {"name": "run_shell", "arguments": {"command": "x"}},
+        }
+    ).encode("utf-8")
+    assert proxy.process_client_line(deep_request) == deep_request
+    deep_value: Any = KEY
+    for _ in range(33):
+        deep_value = {"nested": deep_value}
+    deep_response = json.dumps(
+        {"jsonrpc": "2.0", "id": "deep", "result": {"content": deep_value}}
+    ).encode("utf-8")
+    assert proxy.process_server_line(deep_response) is None
+    deep_output = client_out.getvalue().decode("utf-8")
+    assert KEY not in deep_output
+    deep_error = json.loads(deep_output)
+    assert deep_error["id"] == "deep"
+    assert deep_error["error"]["code"] == -32603
+
+
+def test_mcp_guard_mask_results_cli_masks_before_forwarding_and_keeps_provenance(
+    tmp_path,
+):
+    workspace, script, log_path, db_path, external = _mcp_setup(tmp_path)
+    proc = subprocess.Popen(
+        [
+            str(_leaktrace_exe()),
+            "mcp-guard",
+            "--mask-results",
+            "--",
+            sys.executable,
+            str(script),
+            str(log_path),
+        ],
+        cwd=str(workspace),
+        env=_subprocess_env({"LEAKTRACE_DB_PATH": str(db_path)}),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    raw_lines: list[str] = []
+
+    def send(message: dict[str, Any]) -> None:
+        proc.stdin.write(json.dumps(message) + "\n")
+        proc.stdin.flush()
+
+    def receive() -> dict[str, Any]:
+        line = proc.stdout.readline()
+        assert line, "proxy closed stdout early"
+        raw_lines.append(line)
+        return json.loads(line)
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        receive()
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_file",
+                    "arguments": {"path": str(external)},
+                },
+            }
+        )
+        receive()
+        proc.stdin.close()
+        trailing = proc.stdout.read()
+        assert trailing == ""
+        stderr_text = proc.stderr.read()
+        returncode = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert returncode == 0, (raw_lines, stderr_text)
+    assert stderr_text == ""
+    by_id = {item["id"]: item for item in (json.loads(line) for line in raw_lines)}
+    read_text = by_id[2]["result"]["content"][0]["text"]
+    assert f"OPENAI_API_KEY={MASKED}" in read_text
+    assert KEY not in read_text
+    assert KEY not in "".join(raw_lines)
+    assert KEY not in stderr_text
+    assert f"TOOL read_file" in log_path.read_text(encoding="utf-8").splitlines()
+
+    memory = ProvenanceMemory(db_path)
+    try:
+        entries = memory.lookup_exact(KEY)
+        assert len(entries) == 1
+        assert entries[0].source_type == "TOOL_CALL"
+        assert entries[0].source_location == "tool:mcp:read_file:2"
+        events = memory.list_file_access_events()
+        assert len(events) == 1
+        assert events[0].file_path == external.as_posix()
+        assert events[0].tool_name == "read_file"
+        assert events[0].event_kind == "read"
+        memory.checkpoint()
+    finally:
+        memory.close()
+    blob = b"".join(
+        path.read_bytes()
+        for path in (
+            db_path,
+            Path(f"{db_path}-wal"),
+            Path(f"{db_path}-shm"),
+        )
+        if path.exists()
+    )
+    for raw in (KEY, KEY[4:-4]):
+        assert raw.encode("utf-8") not in blob
 
 
 def test_tool_guard_rejects_invalid_source_and_session():
