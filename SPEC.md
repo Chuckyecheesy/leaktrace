@@ -128,7 +128,7 @@ leaktrace/
     └── test_cli.py
 ```
 
-**Implementation status (after Step 3):** `config.py`, `models.py`, `errors.py`, `detector.py`, and `memory_store.py` are hardened, and `semantic.py`, `forensics.py`, `stream_buffer.py`, `guard.py`, and both indexers are complete against this spec. Tests exist for config, memory store, detector, semantic, forensics, guard, and indexers. `__init__.py` loads `TraceGuard` and `trace_guard` lazily from `guard.py`; both work. `cli.py`, `git_scanner.py`, `LICENSE`, and `tests/test_git_scanner.py` and `tests/test_cli.py` are still missing. `README.md` is a short placeholder that Step 4 expands. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template.
+**Implementation status (after Step 5):** all modules in the layout exist and are implemented against this spec: core modules, `semantic.py`, `forensics.py`, `stream_buffer.py`, `guard.py`, both indexers, `git_scanner.py`, and `cli.py`. Tests exist for config, memory store, detector, semantic, forensics, guard, indexers, Git/log scanning, and CLI (including real temporary Git hook runs). `README.md` and MIT `LICENSE` are present. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template. Step 5 verification passed on 2026-12-27: `uv sync --extra dev`, the full suite (421 passed), `uv run leaktrace --help`, the live CLI dry run in a temporary Git repo, and zero-plaintext checks of SQLite, WAL/SHM sidecars, home files, and captured output all passed.
 
 **Module ownership**
 
@@ -745,11 +745,11 @@ Run the installed CLI against a temporary Git repository with synthetic secrets,
 
 **Acceptance checklist**
 
-- [ ] `uv sync --extra dev` and `uv run pytest` pass completely; `uv run leaktrace --help` works.
-- [ ] All modules in Section 4 exist; `import leaktrace` succeeds; no broken imports or TODO stubs remain.
-- [ ] Commands, flags, defaults, exit codes, and output fields match this spec.
-- [ ] Zero-plaintext tests and live checks pass.
-- [ ] `SPEC.md`, `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` agree; README and MIT LICENSE exist and are accurate.
+- [x] `uv sync --extra dev` and `uv run pytest` pass completely; `uv run leaktrace --help` works.
+- [x] All modules in Section 4 exist; `import leaktrace` succeeds; no broken imports or TODO stubs remain.
+- [x] Commands, flags, defaults, exit codes, and output fields match this spec.
+- [x] Zero-plaintext tests and live checks pass.
+- [x] `SPEC.md`, `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` agree; README and MIT LICENSE exist and are accurate.
 
 ## 14. Delivery order
 
