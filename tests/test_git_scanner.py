@@ -30,7 +30,7 @@ from leaktrace.models import (
     SemanticStatus,
     mask_secret,
 )
-from leaktrace.semantic import SemanticGuard
+from leaktrace.semantic import SEMANTIC_PROBE_TEXT, SemanticGuard
 
 OPENAI_KEY = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
 ANTHROPIC_KEY = "sk-ant-api03-" + "Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2"
@@ -809,6 +809,26 @@ def test_scanner_semantic_fallback_warns_once_and_strict_raises(tmp_path, memory
     strict_stub = StubSemantic(status=fallback_status, strict=True)
     with pytest.raises(SemanticUnavailableError):
         scan_logs(logs, workspace, Detector(), memory, semantic=strict_stub)
+
+
+def test_scanner_semantic_strict_whitespace_only_log_probes_once(tmp_path, memory):
+    workspace = tmp_path / "ws"
+    logs = workspace / "logs"
+    logs.mkdir(parents=True)
+    (logs / "blank.log").write_text("   \n\t\n", encoding="utf-8")
+    fallback_status = SemanticStatus(
+        requested=True,
+        used=False,
+        fallback=True,
+        model="stub-model",
+        error="offline",
+    )
+    stub = StubSemantic(status=fallback_status, strict=True)
+
+    with pytest.raises(SemanticUnavailableError):
+        scan_logs(logs, workspace, Detector(), memory, semantic=stub)
+
+    assert stub.calls == [SEMANTIC_PROBE_TEXT]
 
 
 def test_scanner_disabled_semantic_makes_no_calls(tmp_path, memory):

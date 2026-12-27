@@ -22,12 +22,18 @@ from .errors import ScannerError, SemanticUnavailableError
 from .forensics import (
     build_findings,
     normalize_workspace_path,
+    probe_semantic,
     semantic_findings_for_text,
     sort_findings,
 )
 from .memory_store import ProvenanceMemory
 from .models import ForensicFinding, ScanReport, SemanticStatus
-from .semantic import MAX_SEMANTIC_BLOCK_CHARS, split_semantic_blocks
+from .semantic import (
+    MAX_SEMANTIC_BLOCK_CHARS,
+    SEMANTIC_FALLBACK_PREFIX,
+    has_semantic_content,
+    split_semantic_blocks,
+)
 
 __all__ = [
     "AddedLineUnit",
@@ -60,8 +66,6 @@ DIFF_FLAGS: tuple[str, ...] = (
 _SHA_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _REF_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_PROBE_TEXT = "leaktrace scan availability check"
-_FALLBACK_PREFIX = "Ollama unavailable; deterministic scan only:"
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +559,7 @@ class _SemanticRunner:
         range_spec: str | None = None,
         log_arg: str | None = None,
     ) -> list[ForensicFinding]:
-        if not self.requested or not text:
+        if not self.requested or not has_semantic_content(text):
             return []
         findings, status = semantic_findings_for_text(
             text,
@@ -582,14 +586,14 @@ class _SemanticRunner:
         if status.fallback and not self._warned:
             self._warned = True
             error = " ".join(str(status.error or "unknown error").split())[:200]
-            self.warnings.append(f"{_FALLBACK_PREFIX} {error}")
+            self.warnings.append(f"{SEMANTIC_FALLBACK_PREFIX} {error}")
 
     def finish(self) -> SemanticStatus:
         if not self.requested:
             return SemanticStatus(requested=False)
         if not self.status.requested:
-            result = self.semantic.analyze(_PROBE_TEXT)  # type: ignore[union-attr]
-            self._record(result.status)
+            status = probe_semantic(self.semantic, strict=self.strict)
+            self._record(status)
         if not self.status.requested:
             model = getattr(self.semantic, "model", None)
             self.status = SemanticStatus(

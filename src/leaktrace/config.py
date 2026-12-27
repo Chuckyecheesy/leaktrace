@@ -9,10 +9,17 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
 from .errors import ConfigError
 
@@ -83,25 +90,68 @@ max_log_bytes = 52428800
 """
 
 
+def _require_bool(value: Any) -> Any:
+    if not isinstance(value, bool):
+        raise ValueError("must be a boolean")
+    return value
+
+
+def _require_int(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("must be an integer")
+    return value
+
+
+def _require_number(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("must be a number")
+    return float(value)
+
+
+def _require_str(value: Any) -> Any:
+    if not isinstance(value, str):
+        raise ValueError("must be a string")
+    return value
+
+
+def _require_optional_str(value: Any) -> Any:
+    if value is None or isinstance(value, str):
+        return value
+    raise ValueError("must be a string or null")
+
+
+_StrictBool = Annotated[bool, BeforeValidator(_require_bool)]
+_StrictInt = Annotated[int, BeforeValidator(_require_int)]
+_StrictNumber = Annotated[float, BeforeValidator(_require_number)]
+_StrictStr = Annotated[str, BeforeValidator(_require_str)]
+_OptionalStr = Annotated[str | None, BeforeValidator(_require_optional_str)]
+_ClaudeScope = Annotated[Literal["repo", "all"], BeforeValidator(_require_str)]
+_StreamMode = Annotated[Literal["buffer", "window"], BeforeValidator(_require_str)]
+
+
 class _Section(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
 
 class DetectionSettings(_Section):
-    entropy_threshold: float = Field(default=4.5, gt=0.0, le=8.0, allow_inf_nan=False)
-    entropy_min_length: int = Field(default=24, ge=16)
-    generic_min_length: int = Field(default=8, ge=6)
-    enable_decoders: bool = True
-    enable_url_inspector: bool = True
-    max_decode_depth: int = Field(default=3, ge=0, le=8)
-    max_decodes: int = Field(default=64, ge=0, le=1000)
+    entropy_threshold: _StrictNumber = Field(
+        default=4.5, gt=0.0, le=8.0, allow_inf_nan=False
+    )
+    entropy_min_length: _StrictInt = Field(default=24, ge=16)
+    generic_min_length: _StrictInt = Field(default=8, ge=6)
+    enable_decoders: _StrictBool = True
+    enable_url_inspector: _StrictBool = True
+    max_decode_depth: _StrictInt = Field(default=3, ge=0, le=8)
+    max_decodes: _StrictInt = Field(default=64, ge=0, le=1000)
 
 
 class MemorySettings(_Section):
-    db_path: str | None = None
-    ttl_days: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
-    ngram_size: int = Field(default=8, ge=6, le=32)
-    min_partial_ngram_hits: int = Field(default=2, ge=1, le=32)
+    db_path: _OptionalStr = None
+    ttl_days: _StrictNumber = Field(
+        default=30.0, gt=0.0, allow_inf_nan=False
+    )
+    ngram_size: _StrictInt = Field(default=8, ge=6, le=32)
+    min_partial_ngram_hits: _StrictInt = Field(default=2, ge=1, le=32)
 
     @field_validator("db_path", mode="before")
     @classmethod
@@ -112,17 +162,19 @@ class MemorySettings(_Section):
 
 
 class OllamaSettings(_Section):
-    enabled: bool = False
-    url: str = "http://localhost:11434"
-    model: str = "qwen2.5-coder:3b"
-    timeout_seconds: float = Field(default=20.0, gt=0.0, allow_inf_nan=False)
+    enabled: _StrictBool = False
+    url: _StrictStr = "http://localhost:11434"
+    model: _StrictStr = "qwen2.5-coder:3b"
+    timeout_seconds: _StrictNumber = Field(
+        default=20.0, gt=0.0, allow_inf_nan=False
+    )
 
 
 class IndexerSettings(_Section):
-    env_enabled: bool = True
-    claude_enabled: bool = True
-    claude_scope: Literal["repo", "all"] = "repo"
-    claude_dir: str | None = None
+    env_enabled: _StrictBool = True
+    claude_enabled: _StrictBool = True
+    claude_scope: _ClaudeScope = "repo"
+    claude_dir: _OptionalStr = None
 
     @field_validator("claude_dir", mode="before")
     @classmethod
@@ -133,13 +185,13 @@ class IndexerSettings(_Section):
 
 
 class GuardSettings(_Section):
-    block_outbound: bool = True
-    stream_mode: Literal["buffer", "window"] = "buffer"
-    holdback_chars: int = Field(default=256, ge=16, le=4096)
+    block_outbound: _StrictBool = True
+    stream_mode: _StreamMode = "buffer"
+    holdback_chars: _StrictInt = Field(default=256, ge=16, le=4096)
 
 
 class ScannerSettings(_Section):
-    max_log_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+    max_log_bytes: _StrictInt = Field(default=50 * 1024 * 1024, ge=1024)
 
 
 class AppConfig(_Section):

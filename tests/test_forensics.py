@@ -506,3 +506,25 @@ def test_semantic_findings_for_text_blocks_categories_and_strict():
     )
     assert none_findings == []
     assert none_status.requested is False
+
+
+def test_semantic_findings_for_text_blank_text_probes_availability():
+    from leaktrace.semantic import SEMANTIC_PROBE_TEXT
+
+    fallback_status = SemanticStatus(
+        requested=True, used=False, fallback=True, model="stub-model", error="offline"
+    )
+    fallback_stub = _StubSemantic(status=fallback_status)
+    with pytest.raises(SemanticUnavailableError):
+        semantic_findings_for_text(
+            "   \n\t", fallback_stub, destination_file="a.py", strict=True
+        )
+    assert fallback_stub.calls == [SEMANTIC_PROBE_TEXT]
+
+    healthy = _StubSemantic(findings=[])
+    findings, status = semantic_findings_for_text(
+        "   \n", healthy, destination_file="a.py"
+    )
+    assert findings == []
+    assert status.used is True
+    assert healthy.calls == [SEMANTIC_PROBE_TEXT]

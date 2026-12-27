@@ -835,7 +835,167 @@ def test_strict_ollama_zero_fields_ok_when_available(tmp_path, memory):
         strict=True,
     )(number)
     assert wrapped() == 42
+    assert len(calls) == 2
+    assert "leaktrace strict availability check" in calls[0]
+    assert "leaktrace strict availability check" in calls[1]
+
+
+def test_strict_ollama_probes_before_calling_no_arg_function(tmp_path, memory):
+    transport, calls = _failing_transport()
+    semantic = SemanticGuard(
+        _semantic_settings(),
+        use_ollama=True,
+        transport=transport,
+        sanitizer=Detector().redact,
+    )
+    ran: list[bool] = []
+
+    def target():
+        ran.append(True)
+        return "ok"
+
+    wrapped = trace_guard(
+        root=tmp_path,
+        config=make_config(),
+        memory=memory,
+        semantic=semantic,
+        ollama=True,
+        strict=True,
+    )(target)
+    with pytest.raises(SemanticUnavailableError):
+        wrapped()
+    assert ran == []
     assert len(calls) == 1
+
+
+def _sequence_transport():
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompts.append(body["prompt"])
+        if len(prompts) == 1:
+            return httpx.Response(
+                200, json={"response": json.dumps({"findings": []})}
+            )
+        raise httpx.ConnectError("offline")
+
+    return httpx.MockTransport(handler), prompts
+
+
+def test_strict_ollama_blank_return_and_blank_stream_fail_closed(tmp_path, memory):
+    config = make_config()
+    transport, prompts = _sequence_transport()
+    semantic = SemanticGuard(
+        _semantic_settings(),
+        use_ollama=True,
+        transport=transport,
+        sanitizer=Detector().redact,
+    )
+
+    def blank_return(prompt):
+        return "   "
+
+    wrapped = trace_guard(
+        root=tmp_path,
+        config=config,
+        memory=memory,
+        semantic=semantic,
+        ollama=True,
+        strict=True,
+    )(blank_return)
+    with pytest.raises(SemanticUnavailableError):
+        wrapped("hello")
+    assert len(prompts) == 2
+    assert "leaktrace strict availability check" in prompts[1]
+
+    transport2, prompts2 = _sequence_transport()
+    semantic2 = SemanticGuard(
+        _semantic_settings(),
+        use_ollama=True,
+        transport=transport2,
+        sanitizer=Detector().redact,
+    )
+
+    def blank_stream(prompt):
+        yield "   "
+        yield "  "
+
+    wrapped_stream = trace_guard(
+        root=tmp_path,
+        config=config,
+        memory=memory,
+        semantic=semantic2,
+        ollama=True,
+        strict=True,
+    )(blank_stream)
+    released: list[str] = []
+    with pytest.raises(SemanticUnavailableError):
+        for chunk in wrapped_stream("hello"):
+            released.append(chunk)
+    assert released == []
+    assert len(prompts2) == 2
+
+
+def test_strict_ollama_window_empty_stream_fails_closed(tmp_path, memory):
+    transport, prompts = _sequence_transport()
+    semantic = SemanticGuard(
+        _semantic_settings(),
+        use_ollama=True,
+        transport=transport,
+        sanitizer=Detector().redact,
+    )
+
+    def empty_stream(prompt):
+        if False:
+            yield ""
+
+    wrapped = trace_guard(
+        root=tmp_path,
+        config=make_config(),
+        memory=memory,
+        semantic=semantic,
+        ollama=True,
+        strict=True,
+        stream_mode="window",
+    )(empty_stream)
+    chunks: list[str] = []
+    with pytest.raises(SemanticUnavailableError):
+        for chunk in wrapped("hello"):
+            chunks.append(chunk)
+    assert chunks == []
+    assert len(prompts) == 2
+    assert "leaktrace strict availability check" in prompts[1]
+
+
+async def test_strict_ollama_window_empty_async_stream_fails_closed(tmp_path, memory):
+    transport, prompts = _sequence_transport()
+    semantic = SemanticGuard(
+        _semantic_settings(),
+        use_ollama=True,
+        transport=transport,
+        sanitizer=Detector().redact,
+    )
+
+    async def empty_stream(prompt):
+        if False:
+            yield ""
+
+    wrapped = trace_guard(
+        root=tmp_path,
+        config=make_config(),
+        memory=memory,
+        semantic=semantic,
+        ollama=True,
+        strict=True,
+        stream_mode="window",
+    )(empty_stream)
+    chunks: list[str] = []
+    with pytest.raises(SemanticUnavailableError):
+        async for chunk in wrapped("hello"):
+            chunks.append(chunk)
+    assert chunks == []
+    assert len(prompts) == 2
 
 
 def test_guard_creates_in_memory_memory_when_configured(tmp_path):

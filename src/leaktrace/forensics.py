@@ -19,7 +19,11 @@ from .models import (
     SemanticFinding,
     SemanticStatus,
 )
-from .semantic import split_semantic_blocks
+from .semantic import (
+    SEMANTIC_PROBE_TEXT,
+    has_semantic_content,
+    split_semantic_blocks,
+)
 
 __all__ = [
     "SEMANTIC_MASKED_VALUE",
@@ -29,6 +33,7 @@ __all__ = [
     "finding_sort_key",
     "normalize_workspace_path",
     "offset_to_position",
+    "probe_semantic",
     "remediation_for",
     "semantic_findings_for_text",
     "semantic_to_finding",
@@ -371,6 +376,19 @@ def _raise_if_strict_fallback(status: SemanticStatus, strict: bool) -> None:
         )
 
 
+def probe_semantic(
+    semantic: Any | None, *, strict: bool = False
+) -> SemanticStatus:
+    """Probe Ollama availability with a constant non-secret text."""
+    if semantic is None:
+        return SemanticStatus(requested=False)
+    if hasattr(semantic, "use_ollama") and not bool(getattr(semantic, "use_ollama")):
+        return SemanticStatus(requested=False)
+    result = semantic.analyze(SEMANTIC_PROBE_TEXT)
+    _raise_if_strict_fallback(result.status, strict)
+    return result.status
+
+
 def semantic_findings_for_text(
     text: str,
     semantic: Any | None,
@@ -393,11 +411,13 @@ def semantic_findings_for_text(
         return [], SemanticStatus(requested=False)
     if hasattr(semantic, "use_ollama") and not bool(getattr(semantic, "use_ollama")):
         return [], SemanticStatus(requested=False)
-    blocks = split_semantic_blocks(text)
+    blocks = [
+        block
+        for block in split_semantic_blocks(text)
+        if has_semantic_content(block.text)
+    ]
     if not blocks:
-        result = semantic.analyze("")
-        _raise_if_strict_fallback(result.status, strict)
-        return [], result.status
+        return [], probe_semantic(semantic, strict=strict)
     findings: list[ForensicFinding] = []
     last_status = SemanticStatus(requested=False)
     for block in blocks:

@@ -195,8 +195,9 @@ Enable it with `--ollama` for one scan, `LEAKTRACE_OLLAMA=true`, or
 - With `--strict` and Ollama requested, an unavailable server fails closed with
   exit 2, even if deterministic findings were already collected.
 - In the guard, inbound semantic analysis blocks only `PROMPT_INJECTION`.
-  Outbound semantic findings also block. When a guarded call has no output
-  text, strict mode still probes availability once so it fails closed.
+  Outbound semantic findings also block. In strict mode, when a call has no
+  non-whitespace inbound or outbound text, the guard still probes availability
+  so it fails closed.
 
 No test requires a live Ollama server.
 

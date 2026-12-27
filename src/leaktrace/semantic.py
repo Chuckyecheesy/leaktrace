@@ -26,16 +26,26 @@ except ImportError:  # pragma: no cover - exercised only with a stripped install
 __all__ = [
     "MAX_SEMANTIC_BLOCK_CHARS",
     "OllamaSemanticAnalyzer",
+    "SEMANTIC_FALLBACK_PREFIX",
+    "SEMANTIC_PROBE_TEXT",
     "SemanticBlock",
     "SemanticGuard",
     "analyze_semantics",
+    "has_semantic_content",
     "split_semantic_blocks",
 ]
 
 MAX_SEMANTIC_BLOCK_CHARS = 12_000
 DEFAULT_EXPLANATION = "Semantic risk detected by local Ollama classifier."
+SEMANTIC_PROBE_TEXT = "leaktrace strict availability check"
+SEMANTIC_FALLBACK_PREFIX = "Ollama unavailable; deterministic scan only:"
 _MAX_ERROR_CHARS = 200
 _MAX_EXPLANATION_CHARS = 300
+
+
+def has_semantic_content(text: str) -> bool:
+    """Return True when text has non-whitespace content to analyze."""
+    return bool(text and text.strip())
 
 _CATEGORY_ALIASES: dict[str, str] = {
     "LEAKED_SYSTEM_PROMPT": "LEAKED_SYSTEM_PROMPT",

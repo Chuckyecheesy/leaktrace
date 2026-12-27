@@ -90,8 +90,8 @@ def run_window_sync(
         safe, pending = window_split(pending, holdback_chars)
         if safe:
             yield safe
+    scan(pending)
     if pending:
-        scan(pending)
         yield pending
 
 
@@ -106,6 +106,6 @@ async def run_window_async(
         safe, pending = window_split(pending, holdback_chars)
         if safe:
             yield safe
+    scan(pending)
     if pending:
-        scan(pending)
         yield pending

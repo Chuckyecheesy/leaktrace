@@ -145,6 +145,54 @@ def test_invalid_config_values_raise_config_error(raw):
         parse_config(raw)
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"ollama": {"enabled": "false"}},
+        {"ollama": {"enabled": "yes"}},
+        {"ollama": {"enabled": 1}},
+        {"detection": {"enable_decoders": 1}},
+        {"detection": {"enable_url_inspector": "true"}},
+        {"guard": {"block_outbound": "false"}},
+        {"indexers": {"env_enabled": 0}},
+        {"indexers": {"claude_enabled": "false"}},
+        {"detection": {"entropy_threshold": "4.5"}},
+        {"memory": {"ttl_days": "30"}},
+        {"memory": {"ttl_days": True}},
+        {"ollama": {"timeout_seconds": "20"}},
+        {"ollama": {"timeout_seconds": False}},
+        {"detection": {"max_decodes": 10.0}},
+        {"detection": {"entropy_min_length": "24"}},
+        {"memory": {"ngram_size": 8.0}},
+        {"guard": {"holdback_chars": "256"}},
+        {"scanner": {"max_log_bytes": 1024.0}},
+        {"indexers": {"claude_scope": 1}},
+        {"guard": {"stream_mode": 2}},
+        {"ollama": {"url": 11434}},
+        {"ollama": {"model": True}},
+        {"memory": {"db_path": 123}},
+        {"indexers": {"claude_dir": 123}},
+    ],
+)
+def test_wrong_toml_types_raise_config_error(raw):
+    with pytest.raises(ConfigError):
+        parse_config(raw)
+
+
+def test_integers_are_accepted_for_float_fields():
+    config = parse_config(
+        {
+            "detection": {"entropy_threshold": 5},
+            "memory": {"ttl_days": 30},
+            "ollama": {"timeout_seconds": 20},
+        }
+    )
+    assert config.detection.entropy_threshold == 5.0
+    assert isinstance(config.detection.entropy_threshold, float)
+    assert config.memory.ttl_days == 30.0
+    assert config.ollama.timeout_seconds == 20.0
+
+
 def test_invalid_config_error_names_the_field():
     with pytest.raises(ConfigError, match="guard.holdback_chars"):
         parse_config({"guard": {"holdback_chars": 1}})

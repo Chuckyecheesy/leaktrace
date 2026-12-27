@@ -29,11 +29,11 @@ from .config import (
 )
 from .detector import Detector
 from .errors import ConfigError, LeakBlockedError, SemanticUnavailableError
-from .forensics import build_findings, semantic_findings_for_text
+from .forensics import build_findings, probe_semantic, semantic_findings_for_text
 from .indexers.env_indexer import EnvIndexer
 from .memory_store import ProvenanceMemory, secret_sha256
 from .models import ForensicFinding, SourceType
-from .semantic import SemanticGuard
+from .semantic import SemanticGuard, has_semantic_content
 from .stream_buffer import (
     pass_through_async,
     pass_through_sync,
@@ -496,7 +496,11 @@ class TraceGuard:
             func, resolved.workspace_root
         )
         findings: list[ForensicFinding] = []
+        analyzed = False
         for path, text in fields:
+            if not has_semantic_content(text):
+                continue
+            analyzed = True
             found, _status = semantic_findings_for_text(
                 text,
                 resolved.semantic,
@@ -510,6 +514,8 @@ class TraceGuard:
                 strict=resolved.strict,
             )
             findings.extend(found)
+        if not analyzed:
+            self._verify_strict_semantic(resolved)
         if findings:
             raise LeakBlockedError(findings, reason=_INBOUND_REASON)
 
@@ -553,11 +559,14 @@ class TraceGuard:
             raise LeakBlockedError(deterministic, reason=_OUTBOUND_REASON)
         if not resolved.ollama_requested or resolved.semantic is None:
             return
-        if not fields:
+        analyzable = [
+            (path, text) for path, text in fields if has_semantic_content(text)
+        ]
+        if not analyzable:
             self._verify_strict_semantic(resolved)
             return
         semantic_findings: list[ForensicFinding] = []
-        for path, text in fields:
+        for path, text in analyzable:
             found, _status = semantic_findings_for_text(
                 text,
                 resolved.semantic,
@@ -574,13 +583,13 @@ class TraceGuard:
             raise LeakBlockedError(semantic_findings, reason=_OUTBOUND_REASON)
 
     def _verify_strict_semantic(self, resolved: _ResolvedGuard) -> None:
-        """Fail closed in strict mode when the output has no string fields."""
+        """Fail closed in strict mode when there is no analyzable text."""
         if not resolved.strict or resolved.semantic is None:
             return
-        result = resolved.semantic.analyze("leaktrace strict availability check")
-        if result.status.requested and not result.status.used:
+        status = probe_semantic(resolved.semantic, strict=True)
+        if status.requested and not status.used:
             raise SemanticUnavailableError(
-                result.status.error or "Ollama semantic layer is unavailable"
+                status.error or "Ollama semantic layer is unavailable"
             )
 
 
