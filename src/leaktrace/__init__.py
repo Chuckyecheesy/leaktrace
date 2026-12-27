@@ -16,6 +16,7 @@ __all__ = [
     "Detector",
     "LeakBlockedError",
     "ProvenanceMemory",
+    "ToolGuard",
     "TraceGuard",
     "__version__",
     "load_config",
@@ -24,6 +25,7 @@ __all__ = [
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .guard import TraceGuard, trace_guard
+    from .tool_guard import ToolGuard
 
 
 def __getattr__(name: str) -> Any:
@@ -32,6 +34,10 @@ def __getattr__(name: str) -> Any:
         from . import guard
 
         return getattr(guard, name)
+    if name == "ToolGuard":
+        from . import tool_guard
+
+        return tool_guard.ToolGuard
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

@@ -1,4 +1,4 @@
-"""Typer CLI: ``init``, ``install-hooks``, and ``scan``.
+"""Typer CLI: ``init``, ``install-hooks``, ``scan``, ``agent-hook``, ``mcp-guard``.
 
 This module owns argument validation, the scan pipeline, Rich rendering,
 hook installation, and exit codes. Detection, lineage, and remediation policy
@@ -47,6 +47,7 @@ from .git_scanner import (
     scan_unpushed,
 )
 from .indexers import ClaudeCodeIndexer, EnvIndexer
+from .mcp_proxy import run_mcp_proxy
 from .memory_store import ProvenanceMemory
 from .models import (
     SOURCE_TYPE_LABELS,
@@ -57,6 +58,7 @@ from .models import (
     label_for_secret_type,
 )
 from .semantic import SemanticGuard
+from .tool_guard import MAX_HOOK_INPUT_CHARS, handle_claude_hook
 
 __all__ = ["HOOK_MARKER", "app"]
 
@@ -119,7 +121,7 @@ def _usage_error(message: str) -> None:
     raise typer.Exit(2)
 
 
-def _execute(action: Callable[[], int]) -> None:
+def _execute(action: Callable[[], int], *, failure_exit: int = 2) -> None:
     """Run a command body at the CLI error boundary."""
     try:
         code = action()
@@ -129,16 +131,16 @@ def _execute(action: Callable[[], int]) -> None:
         _print_error(
             f"{type(exc).__name__}: {_sanitize_error_text(str(exc))}"
         )
-        raise typer.Exit(2) from None
+        raise typer.Exit(failure_exit) from None
     except KeyboardInterrupt:
         _print_error("Interrupted")
-        raise typer.Exit(2) from None
+        raise typer.Exit(failure_exit) from None
     except Exception as exc:  # noqa: BLE001 - boundary must hide internals
         _print_error(
             f"Unexpected internal error ({type(exc).__name__}). "
             "Details were hidden to protect secrets."
         )
-        raise typer.Exit(2) from None
+        raise typer.Exit(failure_exit) from None
     raise typer.Exit(int(code))
 
 
@@ -712,3 +714,56 @@ def scan_command(
             strict=strict,
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Live agent tool guard commands
+# ---------------------------------------------------------------------------
+
+_HOOK_AGENTS = {"claude"}
+_HOOK_EVENTS = {"pre-tool-use", "post-tool-use"}
+
+
+def _run_agent_hook(event: str) -> int:
+    try:
+        raw = sys.stdin.read(MAX_HOOK_INPUT_CHARS + 1)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LeakTraceError(
+            f"Cannot read hook input: {type(exc).__name__}"
+        ) from exc
+    if len(raw) > MAX_HOOK_INPUT_CHARS:
+        raise LeakTraceError(
+            f"Hook input exceeds {MAX_HOOK_INPUT_CHARS} characters"
+        )
+    handle_claude_hook(raw, event)
+    return 0
+
+
+@app.command("agent-hook")
+def agent_hook_command(
+    agent: str = typer.Argument(..., metavar="AGENT"),
+    event: str = typer.Argument(..., metavar="EVENT"),
+) -> None:
+    """Handle one Claude Code tool hook payload from stdin."""
+    if agent not in _HOOK_AGENTS:
+        _usage_error("agent-hook supports only the 'claude' agent.")
+    if event not in _HOOK_EVENTS:
+        _usage_error("event must be 'pre-tool-use' or 'post-tool-use'.")
+    failure_exit = 2 if event == "pre-tool-use" else 1
+    _execute(lambda: _run_agent_hook(event), failure_exit=failure_exit)
+
+
+@app.command(
+    "mcp-guard",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def mcp_guard_command(ctx: typer.Context) -> None:
+    """Run an MCP stdio server behind the live tool guard."""
+    argv = list(ctx.args)
+    if argv and argv[0] == (ctx.info_name or "mcp-guard"):
+        argv = argv[1:]
+    if argv and argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        _usage_error("mcp-guard requires a server command after --.")
+    _execute(lambda: run_mcp_proxy(argv))

@@ -3,10 +3,10 @@
 Local-first Stateful AI Guardrail and Leak Forensics tool in Python 3.11+.
 
 leaktrace fingerprints secrets entering AI calls, records where they existed
-before they leaked, and scans staged Git changes, unpushed commits, CI ranges,
-and logs. Its SQLite provenance memory stores hashes, masked previews, and
-origin metadata only. Raw secrets are never written to the database, logs, or
-CLI output.
+before they leaked, guards live AI agent tool calls, and scans staged Git
+changes, unpushed commits, CI ranges, and logs. Its SQLite provenance memory
+stores hashes, masked previews, and origin metadata only. Raw secrets are never
+written to the database, logs, or CLI output.
 
 **Status:** v0.1. The canonical contract is [SPEC.md](SPEC.md).
 
@@ -34,6 +34,8 @@ leaktrace scan --staged        # scan added lines in the index
 leaktrace scan --unpushed      # scan added lines in commits not pushed to a remote
 leaktrace scan --ci --range origin/main..HEAD
 leaktrace scan --log ./logs    # scan one log file or a directory recursively
+leaktrace agent-hook claude pre-tool-use   # Claude Code hook handler (JSON on stdin)
+leaktrace mcp-guard -- <mcp-server-command> [args...]   # guarded MCP stdio proxy
 ```
 
 Exit codes:
@@ -178,6 +180,114 @@ shapes and JSON-encoded tool arguments, without importing any provider SDK.
 - Only `str` chunks are accepted. A non-`str` chunk raises `TypeError` naming
   the type only. Generator exceptions propagate unchanged.
 
+## Live agent tool guard
+
+The live guard stops secrets read from sensitive files from leaving through
+later shell, web, message, or MCP tool calls. It uses the same provenance
+memory and masking rules as `@trace_guard` and never calls Ollama.
+
+- **Tool arguments are outbound.** Before a tool runs, each extracted argument
+  string is scanned for deterministic secrets and provenance matches (exact or
+  partial); JSON-encoded objects and arrays are decoded and scanned too. Any
+  finding blocks the call with masked findings only. Each field is scanned on
+  its own, and partial matching needs a contiguous fragment at least as long
+  as the configured n-gram size (9 by default). A known secret split into
+  shorter fragments or spread across separate fields can evade partial
+  matching. For a fixed list of exact local-file tool names (such as `Read`,
+  `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `read_file`, `write_file`,
+  `view_file`, and `get_file_contents`), path-named fields such as `file_path`, `path`, and
+  `paths` are skipped only when the value is a single local path with no URL
+  scheme or whitespace, so a long temporary path is not mistaken for a
+  high-entropy secret. URL values in path fields, secret strings in path
+  fields, and all fields of web or shell tools (including names such as
+  `read_url` and `read_page`) are scanned in full.
+- **Tool results are inbound.** Results are never blocked. Detected secrets
+  in results are stored as `TOOL_CALL` provenance (hashes and masks only), and
+  sensitive file reads/writes (`Read`, `Write`, `Edit`, `MultiEdit`,
+  `NotebookEdit`, and read/write-like MCP tools) add metadata-only file-access
+  events. This lets a later tool call containing a copied or partial secret be
+  blocked with lineage such as `TOOL_CALL tool:claude-code:Read:toolu_...`.
+
+### Claude Code hooks
+
+Add both hooks to `.claude/settings.json` (or your user settings). Keep
+`leaktrace` on `PATH`, for example by activating the project virtual
+environment:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "leaktrace agent-hook claude pre-tool-use" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "leaktrace agent-hook claude post-tool-use" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`pre-tool-use` exits 0 when clean and exits 2 with a safe stderr message when
+it blocks; Claude Code treats exit 2 as a tool block. Errors also fail closed
+with exit 2. `post-tool-use` exits 0 after indexing; malformed input or guard
+failures exit 1 as a non-blocking error because the tool already ran. Stdout is
+always empty. The hooks read the payload from stdin and never print or store
+raw tool inputs or results. This revision does not write `.claude/settings.json`
+automatically.
+
+### MCP stdio proxy
+
+Put `leaktrace mcp-guard --` in front of an MCP stdio server command:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "leaktrace",
+      "args": ["mcp-guard", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/repo"]
+    }
+  }
+}
+```
+
+- The child process runs without a shell with piped stdin/stdout and inherited
+  stderr. Client `tools/call` arguments are checked before forwarding. A
+  blocked call gets a JSON-RPC error response with code `-32001` and a safe
+  masked message, and never reaches the server. A blocked notification is
+  dropped.
+- Allowed tool results are observed after the server responds and then
+  forwarded. If observation fails, the result is replaced with a generic
+  `-32603` error. Sensitive file reads/writes record access events and the
+  detected secrets in results become `TOOL_CALL` provenance.
+- Other requests, notifications, and server-initiated messages pass through
+  unchanged. Malformed JSON, invalid UTF-8, oversize lines, JSON scalars, and
+  client batch arrays are rejected without forwarding. Lines are limited to
+  10,000,000 bytes excluding the newline. Stdout carries only MCP protocol
+  bytes; stderr belongs to the child and leaktrace never prints user-facing
+text from the proxy.
+- Exit status is the child's exit code (a signal termination maps to 1). A
+  missing command or a child start failure exits 2 with a safe message.
+
+Limits: the live guard blocks only secret values in tool-call arguments. It
+does not redact or rewrite arguments, does not block reading sensitive files,
+and depends on detector coverage for secrets returned from non-`.env` files.
+Each argument string is scanned separately, so a known secret split into
+fragments shorter than the n-gram size or across separate fields is not
+matched partially. Claude Code hooks need manual configuration and `leaktrace`
+on `PATH`; `mcp-guard` covers stdio MCP servers only, not HTTP/SSE transports
+or non-`tools/call` traffic, and rejects client batch arrays rather than
+inspecting them.
+
 ## Optional local Ollama semantic layer
 
 The default path is fully offline. The only optional network call goes to a
@@ -280,16 +390,41 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   Git objects, CI artifacts, and logs remain plaintext under their own
   controls. leaktrace does not rotate credentials; rotate any exposed
   credential manually.
+- **Live agent tool guard.** Tool-call arguments are checked deterministically
+  and against provenance memory before a hook allows the call or the MCP proxy
+  forwards it. Local path metadata is exempted only for exact local-file tool
+  names and single local-path tokens; URLs and other values in path-named
+  fields are scanned. The guard does not inspect ordinary assistant text,
+  direct network calls made by a tool after it starts, or tool calls sent
+  outside the supported hook/MCP entry points. Tool results and `.env`
+  auto-indexing can put secrets into provenance memory, but only as hashes,
+  masks, and metadata; raw values remain in the agent/tool process memory and
+  in whatever context the agent keeps. Hook fields are trusted for tool name,
+  input, result, and cwd but never printed, and pre-tool-use errors fail
+  closed. The MCP proxy supports stdio JSON-RPC `tools/call` only, keeps
+  allowed call arguments briefly in process memory until the matching response
+  arrives, and replaces results with a generic error if result observation
+  fails. Agent logs and MCP server stderr are outside leaktrace's control.
 - **Known v0.1 limitations.** Inbound guard traffic is indexed and allowed.
   `block_outbound=false` bypasses outbound checks by design. Windowed
   streaming can release a prefix of a secret longer than the holdback.
   Unpushed mode skips merge commits. CI mode checks the net diff only. `.env`
   values shorter than 4 characters are not indexed, and short secrets below
   the n-gram run threshold have no partial lineage. The semantic layer is a
-  probabilistic classifier, not a guarantee, and is disabled by default.
+  probabilistic classifier, not a guarantee, and is disabled by default. The
+  live tool guard blocks only secret values in tool-call arguments; it does
+  not redact or rewrite arguments, does not block reading sensitive files,
+  has no semantic layer, and depends on detector coverage for secrets returned
+  from non-`.env` files. Arguments are scanned per field, so a known secret
+  split into fragments shorter than the n-gram size or across separate fields
+  can evade partial matching. Claude Code hooks need manual configuration and
+  `leaktrace` on `PATH`; `mcp-guard` covers stdio MCP servers only, not
+  HTTP/SSE transports or non-`tools/call` traffic.
 - **Resource bounds.** Decode depth/attempt budgets, URL-value budget,
   Base64 blob cap, env file size cap, Claude file size and file count caps,
-  log size cap, and 12,000-character semantic blocks bound worst-case work.
+  log size cap, 12,000-character semantic blocks, hook stdin cap (10,000,000
+  characters), MCP line cap (10,000,000 bytes excluding newline), and tool
+  extraction depth/JSON string caps bound worst-case work.
 
 ## Development
 

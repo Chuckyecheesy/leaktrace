@@ -82,18 +82,24 @@ def _git_hook_env(tmp_path: Path) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def test_help_lists_exactly_three_commands(tmp_path, monkeypatch):
+def test_help_lists_exactly_five_commands(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = _invoke(["--help"])
     assert result.exit_code == 0
     out = " ".join(result.stdout.split())
-    for command in ("init", "install-hooks", "scan"):
+    for command in ("init", "install-hooks", "scan", "agent-hook", "mcp-guard"):
         assert command in out
     scan_help = _invoke(["scan", "--help"])
     assert scan_help.exit_code == 0
     scan_out = " ".join(scan_help.stdout.split())
     for option in ("--staged", "--unpushed", "--ci", "--range", "--log", "--ollama", "--strict"):
         assert option in scan_out
+    agent_help = _invoke(["agent-hook", "--help"])
+    assert agent_help.exit_code == 0
+    assert "AGENT" in agent_help.stdout and "EVENT" in agent_help.stdout
+    mcp_help = _invoke(["mcp-guard", "--help"])
+    assert mcp_help.exit_code == 0
+    assert "MCP" in mcp_help.stdout
 
 
 def test_usage_errors_exit_two(tmp_path, monkeypatch):
@@ -110,6 +116,11 @@ def test_usage_errors_exit_two(tmp_path, monkeypatch):
         ["scan", "--log"],
         ["scan", "--unknown"],
         ["unknown-command"],
+        ["agent-hook"],
+        ["agent-hook", "claude"],
+        ["agent-hook", "other", "pre-tool-use"],
+        ["agent-hook", "claude", "bogus"],
+        ["mcp-guard"],
     ]
     for args in cases:
         result = _invoke(args)

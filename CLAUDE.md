@@ -4,7 +4,7 @@
 
 ## Project
 
-leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool in Python 3.11+. It links `@trace_guard`, `.env` and Claude Code indexers, and Git/CI/log scanners through a zero-plaintext SQLite provenance memory in WAL mode.
+leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool in Python 3.11+. It links `@trace_guard`, the live agent tool guard (`tool_guard.py`, `mcp_proxy.py`, `agent-hook`, `mcp-guard`), `.env` and Claude Code indexers, and Git/CI/log scanners through a zero-plaintext SQLite provenance memory in WAL mode.
 
 ## Required rules
 
@@ -19,8 +19,9 @@ leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool in Pyth
 ## Current state and approach
 
 - Step 1 created the spec and instruction files. Step 2 hardened `config.py`, `models.py`, `errors.py`, `detector.py`, and `memory_store.py`, and added their tests. Step 3 finished `semantic.py`, both indexers, `forensics.py`, `stream_buffer.py`, and `guard.py`, and added `tests/test_semantic.py`, `tests/test_indexers.py`, `tests/test_forensics.py`, and `tests/test_guard.py`.
-- Step 4 added `git_scanner.py`, `cli.py`, `install-hooks`, `LICENSE`, the full `README.md`, and `tests/test_git_scanner.py` and `tests/test_cli.py` (including real temporary Git hook runs). All modules in `SPEC.md` Section 4 now exist. Implementation and verification status is tracked in `SPEC.md` Section 4; update it there and keep this file aligned. `__init__.py` loads `TraceGuard` and `trace_guard` lazily from `guard.py`; `import leaktrace` and both guard exports work.
-- Dependency order: `models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `git_scanner` → `cli`. Do not create circular imports.
+- Step 4 added `git_scanner.py`, `cli.py`, `install-hooks`, `LICENSE`, the full `README.md`, and `tests/test_git_scanner.py` and `tests/test_cli.py` (including real temporary Git hook runs). Step 6 (2026-12-27) added the live agent tool guard: `tool_guard.py`, `mcp_proxy.py`, the `agent-hook` and `mcp-guard` commands, and `tests/test_tool_guard.py`. All modules in `SPEC.md` Section 4 exist. Implementation and verification status is tracked in `SPEC.md` Section 4; update it there and keep this file aligned. `__init__.py` loads `TraceGuard`, `trace_guard`, and `ToolGuard` lazily; `import leaktrace` and all three exports work.
+- Dependency order: `models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `tool_guard` → `mcp_proxy` → `git_scanner` → `cli`. Do not create circular imports.
+- Tool-call arguments are outbound and block on deterministic or provenance findings; tool results are inbound and never block. `tool_guard.py` and `mcp_proxy.py` never print user-facing text, never call Ollama, and never store raw tool arguments or results. The live tool guard never edits Claude Code settings or MCP client config automatically.
 - Shared finding assembly, lineage and file-access attachment, semantic-to-finding conversion, and remediation belong in `forensics.py`. `cli.py` only renders findings.
 - Preserve the public API and exit codes in `SPEC.md`: `0` clean, `1` findings, `2` usage/config/runtime error. `--strict` only matters when Ollama is requested.
 

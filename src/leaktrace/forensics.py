@@ -207,6 +207,8 @@ def attach_file_access(
                     )
                 )
             _add(memory.list_file_access_events(source_location=origin.source_location))
+        elif source_type == "TOOL_CALL":
+            _add(memory.list_file_access_events(source_location=origin.source_location))
         evidence = [records[row_id].to_evidence() for row_id in sorted(records)]
         attached.append(origin.model_copy(update={"file_access": evidence}))
     return attached

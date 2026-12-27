@@ -19,7 +19,12 @@ from ..detector import Detector
 from ..memory_store import ProvenanceMemory, secret_sha256
 from ..models import IndexStats, SourceType
 
-__all__ = ["ClaudeCodeIndexer", "index_claude_sessions"]
+__all__ = [
+    "ClaudeCodeIndexer",
+    "index_claude_sessions",
+    "is_sensitive_path",
+    "sanitize_session_key",
+]
 
 _MAX_FILE_BYTES = 10_000_000
 _MAX_FILES = 2_000
@@ -71,7 +76,7 @@ def _plain(value: object) -> str:
     return str(getattr(value, "value", value))
 
 
-def _sanitize_session_key(value: str) -> str:
+def sanitize_session_key(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (value or "").strip())
     cleaned = cleaned[:64]
     return cleaned or "unknown"
@@ -176,7 +181,7 @@ def _is_sensitive_basename(name: str) -> bool:
     return any(lower.endswith(suffix) for suffix in _SENSITIVE_SUFFIXES)
 
 
-def _is_sensitive_path(path: Path) -> bool:
+def is_sensitive_path(path: Path) -> bool:
     if _is_sensitive_basename(path.name):
         return True
     posix = path.as_posix().lower()
@@ -314,7 +319,7 @@ class ClaudeCodeIndexer:
 
     # ---------------------------------------------------------------- parsing
     def _index_jsonl(self, path: Path, content: str, stats: IndexStats) -> None:
-        fallback_session = _sanitize_session_key(path.stem)
+        fallback_session = sanitize_session_key(path.stem)
         entries: list[tuple[int, Any, str | None]] = []
         for line_no, raw_line in enumerate(content.split("\n"), start=1):
             line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
@@ -340,7 +345,7 @@ class ClaudeCodeIndexer:
             )
 
     def _index_json(self, path: Path, content: str, stats: IndexStats) -> None:
-        fallback_session = _sanitize_session_key(path.stem)
+        fallback_session = sanitize_session_key(path.stem)
         try:
             payload = json.loads(content)
         except (json.JSONDecodeError, ValueError, RecursionError):
@@ -481,13 +486,13 @@ class ClaudeCodeIndexer:
     ) -> None:
         stats.units_scanned += 1
         if record is None:
-            session_key = _sanitize_session_key(fallback_session)
+            session_key = sanitize_session_key(fallback_session)
             location = f"claude_session_{session_key}:turn_{turn}"
             if raw_text:
                 self._index_text(raw_text, session_key, location, stats)
             return
         session_raw = _first_session_id(record) or document_session or fallback_session
-        session_key = _sanitize_session_key(session_raw)
+        session_key = sanitize_session_key(session_raw)
         location = f"claude_session_{session_key}:turn_{turn}"
         text = _extract_record_text(record)
         if text:
@@ -566,7 +571,7 @@ class ClaudeCodeIndexer:
             if not isinstance(raw_path, str) or not raw_path.strip():
                 continue
             candidate = self._resolve_tool_path(raw_path.strip(), record_cwd)
-            if not _is_sensitive_path(candidate):
+            if not is_sensitive_path(candidate):
                 continue
             relative = self._relative_to_workspace(candidate)
             stored = relative if relative is not None else candidate.as_posix()

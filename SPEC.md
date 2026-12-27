@@ -1,9 +1,9 @@
 # leaktrace v0.1 Specification
 
-**Status:** Frozen for v0.1 implementation · **Date:** 2026-12-26 · **License:** MIT
+**Status:** Frozen for v0.1 implementation, with the live agent tool guard revision of 2026-12-27 · **Date:** 2026-12-26 · **License:** MIT
 **Canonical source:** this file. `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` point here.
 
-The interview was interrupted before the answers were recorded. The recommended choices from that interview are locked below as v0.1 defaults. Change a locked choice only by changing this file first (Section 15).
+The interview was interrupted before the answers were recorded. The recommended choices from that interview are locked below as v0.1 defaults. Change a locked choice only by changing this file first (Section 15). The 2026-12-27 revision adds D-17 and extends the runtime guard with live agent tool-call blocking (Sections 9.6 and 11.6), as requested by the user.
 
 ---
 
@@ -11,7 +11,7 @@ The interview was interrupted before the answers were recorded. The recommended 
 
 leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool. It links three layers through one provenance memory:
 
-1. **Runtime guard (`leaktrace.guard`).** The `@trace_guard` decorator fingerprints secrets entering an AI call, records their source, and blocks secrets leaving the call.
+1. **Runtime guard (`leaktrace.guard`, `leaktrace.tool_guard`, `leaktrace.mcp_proxy`).** The `@trace_guard` decorator fingerprints secrets entering an AI call, records their source, and blocks secrets leaving the call. The live agent tool guard blocks secrets in AI agent tool-call arguments before shell, web, or MCP tools run.
 2. **Local indexers (`leaktrace.indexers`).** The `.env` indexer and the Claude Code session indexer record where a secret existed before it leaked.
 3. **Scanner and CLI (`leaktrace.cli`, `leaktrace.git_scanner`).** Commands scan staged Git changes, unpushed commits, CI ranges, and logs. Each finding is cross-checked against provenance memory and shown with a lineage trace.
 
@@ -39,6 +39,7 @@ The default path is fully offline. The only optional network call goes to a loca
 | D-14 | Ollama privacy | Allow loopback URLs only. Redact deterministic secrets before any text is sent to Ollama. Redact model explanations before display. |
 | D-15 | Coverage | Use the draft catalogue: OpenAI, Anthropic, AWS key ID and secret, GitHub classic and PAT, Stripe, Slack token and webhook, PEM/PGP private keys, JWT, generic assignments, entropy, Base64/hex, and URL inspection. Do not add more providers in v0.1. |
 | D-16 | Agent docs | `SPEC.md` is canonical. Ship `AGENTS.md` for Freebuff, `CLAUDE.md` for Claude Code, and `.cursor/rules/leaktrace.mdc` for Cursor. All three defer to this file. |
+| D-17 | Live agent tool guard | Tool-call arguments are outbound: block every deterministic or provenance finding before the tool runs. Tool results are inbound: never block them; index detected secrets as `TOOL_CALL` provenance and record sensitive-file access metadata. The live guard never calls Ollama. |
 
 Additional runtime decisions:
 
@@ -46,7 +47,7 @@ Additional runtime decisions:
 - Runtime dependencies are exactly `typer`, `rich`, `pydantic`, and `httpx`. Dev dependencies are `pytest` and `pytest-asyncio`. Use the standard library for SQLite, Git subprocesses, hashing, JSON, and parsing.
 - The console entry point is `leaktrace = leaktrace.cli:app`. `python -m leaktrace` must also work.
 - The system Python on this machine is 3.9.6 and is **not supported**. Use `uv` with a managed Python 3.11+ environment.
-- Commands in scope are `init`, `install-hooks`, and `scan`. Do not add other commands. No JSON output mode or extra flags beyond those named in this spec.
+- Commands in scope are `init`, `install-hooks`, `scan`, `agent-hook`, and `mcp-guard`. Do not add other commands. No JSON output mode or extra flags beyond those named in this spec.
 
 ## 3. Architecture and data flow
 
@@ -59,6 +60,10 @@ flowchart LR
     CI -->|"hashes + masks + access events"| MEM
     G -->|"hashes + masks"| MEM
     G --> OUD["Outbound check"]
+    AG["Agent tool call<br/>Claude hook / MCP"] --> TG["ToolGuard"]
+    TG -->|"block secret in arguments"| AG
+    TG -->|"hashes + masks + access events"| MEM
+    TG --> LIN
     DET["Detector<br/>deterministic"] --> OUD
     MEM --> OUD
     SC["Git / CI / log scanner"] --> DET
@@ -76,14 +81,15 @@ flowchart LR
 - Indexers and the guard write only hashes, masked previews, and origin metadata to memory. Raw secret values stay in process memory only.
 - Detection is stateless. Lineage always comes from a provenance lookup after detection.
 - The guard scans inputs before calling the wrapped function. It scans outputs before returning them.
+- The live agent tool guard treats tool-call arguments as outbound and blocks deterministic or provenance findings before the tool runs. Tool results are inbound: they are never blocked, detected secrets are recorded as `TOOL_CALL` provenance, and sensitive file reads/writes are recorded as access events. It does not run the semantic layer.
 - Scans run the `.env` and Claude indexers before detection, when enabled.
 - The semantic layer is optional and never changes deterministic results.
 
 **Module dependency order**
 
-`models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `git_scanner` → `cli`.
+`models` → `errors` → `config` → `detector`, `memory_store` → `semantic` → `forensics` → `indexers`, `stream_buffer`, `guard` → `tool_guard` → `mcp_proxy` → `git_scanner` → `cli`.
 
-Lower modules must not import higher modules. `models` imports no project module. `errors.LeakBlockedError` imports `ForensicFinding` from `models`. `forensics` owns shared finding assembly, lineage and file-access attachment, semantic-to-finding conversion, and remediation helpers. `guard` re-exports `LeakBlockedError` and `trace_guard`. `cli` is the only module that prints user-facing output or calls `sys.exit`/`typer.Exit`; it renders findings built below it and holds no detection, lineage, or remediation policy.
+Lower modules must not import higher modules. `models` imports no project module. `errors.LeakBlockedError` imports `ForensicFinding` from `models`. `forensics` owns shared finding assembly, lineage and file-access attachment, semantic-to-finding conversion, and remediation helpers. `guard` re-exports `LeakBlockedError` and `trace_guard`. `tool_guard` owns live agent tool-call policy; `mcp_proxy` owns MCP stdio framing and writes only MCP protocol bytes to stdout. `cli` is the only module that prints user-facing output or calls `sys.exit`/`typer.Exit`; it renders findings built below it and holds no detection, lineage, or remediation policy.
 
 ## 4. Repository layout and module ownership
 
@@ -107,6 +113,8 @@ leaktrace/
 │   ├── forensics.py                  # add: finding assembly, lineage, remediation
 │   ├── git_scanner.py               # add: Git/log scanning and unified-diff parsing
 │   ├── guard.py                      # add: TraceGuard, trace_guard
+│   ├── tool_guard.py                 # add: ToolGuard, Claude Code hook adapter
+│   ├── mcp_proxy.py                  # add: guarded MCP stdio proxy
 │   ├── memory_store.py               # exists; add file-access events, permissions
 │   ├── models.py                     # exists; add file-access evidence model/fields
 │   ├── semantic.py                   # exists; add loopback policy and hardening
@@ -124,11 +132,12 @@ leaktrace/
     ├── test_indexers.py
     ├── test_forensics.py
     ├── test_guard.py
+    ├── test_tool_guard.py
     ├── test_git_scanner.py
     └── test_cli.py
 ```
 
-**Implementation status (after Step 5):** all modules in the layout exist and are implemented against this spec: core modules, `semantic.py`, `forensics.py`, `stream_buffer.py`, `guard.py`, both indexers, `git_scanner.py`, and `cli.py`. Tests exist for config, memory store, detector, semantic, forensics, guard, indexers, Git/log scanning, and CLI (including real temporary Git hook runs). `README.md` and MIT `LICENSE` are present. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template. Step 5 verification passed on 2026-12-27: `uv sync --extra dev`, the full test suite (452 tests after the code-review fixes), `uv run leaktrace --help`, the live CLI dry run in a temporary Git repo, and zero-plaintext checks of SQLite, WAL/SHM sidecars, home files, and captured output all passed.
+**Implementation status (after Step 6):** all modules in the layout exist and are implemented against this spec: core modules, `semantic.py`, `forensics.py`, `stream_buffer.py`, `guard.py`, `tool_guard.py`, `mcp_proxy.py`, both indexers, `git_scanner.py`, and `cli.py`. Tests exist for config, memory store, detector, semantic, forensics, guard, tool guard, indexers, Git/log scanning, and CLI (including real temporary Git hook runs and a real fake MCP stdio server). `README.md` and MIT `LICENSE` are present. `DEFAULT_CONFIG_TEXT` in `config.py` matches the Section 5 template. Step 5 verification passed on 2026-12-27 (full suite 452 tests, live dry run, zero-plaintext checks). Step 6 verification passed on 2026-12-27: `uv run pytest -q` (473 tests after the audit fixes), `uv run leaktrace --help` (five commands), a live dry run in a temporary Git repo and isolated HOME covering staged scanning, Claude Code hook blocking and `TOOL_CALL` lineage, MCP proxy blocking/forwarding, and zero-plaintext checks of SQLite, WAL/SHM sidecars, and captured output all passed.
 
 **Module ownership**
 
@@ -143,6 +152,8 @@ leaktrace/
 | `indexers/*` | Read local files, create provenance/access records | Store file contents or follow unsafe symlinks |
 | `stream_buffer.py` | Holdback, scanning boundary logic for streams | Import provider SDKs |
 | `guard.py` | Decoration, extraction, inbound/outbound policy | Print output or let raw values escape in errors |
+| `tool_guard.py` | Live agent tool-call checking, tool-result provenance and access observation, Claude Code hook input parsing | Make Ollama calls, print user-facing output, or store raw values or file contents |
+| `mcp_proxy.py` | MCP stdio JSON-RPC framing, request/response matching, fail-closed error responses | Interpret tool-specific policy beyond `ToolGuard`, print user-facing output, or use a shell |
 | `git_scanner.py` | Git commands, pure diff-parsing and log-enumeration helpers, semantic chunking | Use a shell, emit unsanitized output, or duplicate lineage/remediation logic |
 | `cli.py` | Argument validation, pipeline, Rich rendering, hooks, exit codes | Put policy logic in presentation code |
 
@@ -319,6 +330,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 - When assembling a finding, attach active events (up to the finding's TTL view) as follows, then deduplicate by event row ID:
   - To a `CLAUDE_CODE` origin: events in the same `session_id` whose `file_path` equals the workspace file path of any `ENV_FILE` origin in the same finding, plus events with the same `source_location` as that origin.
   - To an `ENV_FILE` origin: events whose `file_path` equals that origin's file path.
+  - To a `TOOL_CALL` origin: events whose `source_location` equals the origin's `source_location`.
 - For `ENV_FILE` origin locations like `apps/api/.env:4`, the origin file path is the substring before the final `:<line>`. Matching is on normalized POSIX paths relative to `workspace_root` whenever the file is inside it.
 - A finding with no matching fingerprint origins gets no evidence. Access events never change `match_kind`.
 
@@ -525,6 +537,50 @@ This gives the strongest guarantee: no outbound chunk is released before the com
 
 When effective `block_outbound` is false, both modes simply yield original chunks as they arrive with no buffering. Inbound checks still run first.
 
+### 9.6 Live agent tool guard (`tool_guard.py` and `mcp_proxy.py`)
+
+The live tool guard protects AI agent tool calls between the agent and its tools. Tool-call arguments are outbound; tool results are inbound. It uses the same provenance memory, detector, finding assembly, lineage, and masking rules as `@trace_guard`, never calls Ollama, and stores only hashes, masks, access metadata, and call labels.
+
+**`ToolGuard` API (`leaktrace.tool_guard`, re-exported lazily from `leaktrace`)**
+
+`ToolGuard(source="agent", *, session_id=None, root=None, config=None, memory=None, detector=None)`:
+
+- `source` is a display/source label matching `^[A-Za-z0-9_.-]{1,64}$`; the Claude Code adapter uses `claude-code`, the MCP proxy uses `mcp`, and the default is `agent`. Invalid values raise `ValueError`.
+- `session_id` follows Section 9.1 validation (strip, empty becomes `None`, over 128 characters raises `ValueError`). Calls may override it per call.
+- Resolution is lazy on first use and thread-safe: config from `root` or cwd, `workspace_root`, DB path, memory TTL/ngram settings, and detector. If `memory` is injected, the caller owns it. On first resolution, when `indexers.env_enabled` is true, run the env indexer once for that binding against `workspace_root`; indexer errors are not fatal and must not leak raw values. Never auto-run Claude indexing. `prepare()` resolves eagerly; `close()` closes memory only when `ToolGuard` created it; the object also works as a context manager.
+- `guard.extract_value_fields(value, base_path)` exposes the Section 9.2 walker for tool arguments and results. It returns deterministic `(path, text)` pairs from strings, dict values, list/tuple items, and JSON-encoded object/array strings (original string plus decoded fields), with depth max 32 and JSON string cap 2,000,000 characters. Mapping keys, scalars, `None`, bytes, sets, and arbitrary objects are not scanned. Paths start with the supplied base (`arguments` or `result`), and JSON-decoded fields add `<json>` and mapping/index suffixes exactly as in Section 9.2.
+
+`check_tool_call(tool_name, arguments, *, session_id=None) -> None`:
+
+- Blocking happens before the tool runs. `tool_name` must be a non-empty string; otherwise raise `ValueError`. Sanitize the tool name for display by replacing characters outside `[A-Za-z0-9_.-]` with `_`, truncating to 64 characters, and using `tool` when empty.
+- Extract fields from `arguments` with base `arguments` (skip when `arguments` is `None`). Local-file path metadata is skipped only for exact local-file tool names and only for local path values. A tool qualifies when the last `__`-separated segment of `tool_name`, lowercased, is one of `read`, `read_file`, `readfile`, `read_text_file`, `view`, `view_file`, `notebookread`, `notebook_read`, `get_file_contents`, `get_file_content`, `write`, `write_file`, `writefile`, `edit`, `edit_file`, `multiedit`, `multi_edit`, `notebookedit`, `notebook_edit`, `delete_file`, `move_file`, `create_file`, or `update_file`. For a qualifying tool, skip a field only when its path contains a filesystem path key segment (`file_path`, `notebook_path`, `path`, `paths`, `file`, `filename`, or `target_file`) and the field's text is one local path token: non-empty, no whitespace, no URL/URI scheme (a Windows drive such as `C:\` is allowed), does not start with `//` or `\\`, and contains `/` or `\` or starts with `~` or `.`. This keeps long local paths from being mistaken for high-entropy secrets. URL or other non-local values in path-named fields, secret strings in path-named fields, and all fields of other tools (including names such as `read_url`, `read_page`, or `write_url` that are not in the exact list) are scanned normally. Path fields are still used by result observation for access events. For each remaining field, call `build_findings` with the detector and memory, `mode="guard"`, fixed destination `tool:<source>:<safe-tool-name>` at line 1, column 1, context `"tool:<path>"`, and the guard `workspace_root`. Fields are scanned independently with no cross-field concatenation; partial matching needs a contiguous run at least as long as the configured n-gram size, so a known secret split into shorter fragments or spread across separate fields can evade partial matching. Aggregate all deterministic (exact and unmatched) and partial findings across fields in field order. If any finding exists, raise `LeakBlockedError(findings, reason="Agent tool call blocked")` before the tool has any side effect. Blocked arguments are never recorded as provenance.
+- No semantic analysis runs, arguments are never modified, and no raw value appears in the error.
+
+`observe_tool_result(tool_name, arguments, result, *, session_id=None, call_id=None, cwd=None) -> None`:
+
+- Inbound handling after a tool succeeds; never blocks on secret content. `tool_name` must be a non-empty string. `call_id` must be a string or `None`. Source location is `tool:<source>:<safe-tool-name>` plus `:<safe-call-id>` when a non-empty call ID is present; tool and call components use the same sanitization and 64-character cap.
+- Sensitive file access: determine the tool action from the last `__`-separated segment of `tool_name`, lowercased. Read-like names: `read`, `read_file`, `readfile`, `read_text_file`, `view`, `view_file`, `notebookread`, `notebook_read`, `get_file_contents`, `get_file_content`, or names starting with `read_`. Write-like names: `write`, `write_file`, `writefile`, `edit`, `edit_file`, `multiedit`, `multi_edit`, `notebookedit`, `notebook_edit`, `delete_file`, `move_file`, or names starting with `write_`, `edit_`, `create_file`, `update_file`, `delete_file`, `move_file`. For these tools only, collect string paths from `arguments` keys `file_path`, `notebook_path`, `path`, `paths`, `file`, `filename`, and `target_file` (a list/tuple of strings is allowed for path-list keys). Expand `~`; resolve relative paths against `cwd` when supplied (absolute, or relative to `workspace_root` when `cwd` is relative) and otherwise against `workspace_root`. Normalize with OS rules without resolving symlinks. Store a path inside `workspace_root` relative to it in POSIX form; store others as normalized absolute POSIX paths. If the path matches the sensitive-path rules in Section 8.3, call `record_file_access(file_path, safe-tool-name, "read"|"write", session_id=<effective session>, source_location=<call location>, ttl_days=[memory].ttl_days)`. Deduplicate the same normalized path within one call. No file contents are stored, and non-sensitive paths are ignored.
+- Result provenance: extract fields from `result` with base `result` (skip when `result` is `None`). Run the deterministic detector on each field; record each distinct candidate SHA-256 once per call with `source_type=TOOL_CALL`, `source_location=<call location>`, `session_id=<effective session>`, `secret_type=candidate.secret_type`, and the configured TTL via `memory.record`. This applies to every successful tool result, not only sensitive-file reads, so a secret that enters agent context can be matched later as exact or partial provenance. Record no finding and do not block. Attach the call's access events to this origin per Section 6.6.
+- `cwd` affects only relative sensitive-path normalization; it defaults to `workspace_root`. All raw values stay in process memory.
+
+**Claude Code hook adapter**
+
+`parse_claude_hook_input(raw, event) -> ClaudeHookEvent` and `handle_claude_hook(raw, event, *, guard=None)` parse and handle one Claude Code hook payload; the CLI uses them:
+
+- `event` is `pre-tool-use` or `post-tool-use`; any other value raises `ValueError`. `raw` must be a string of at most 10,000,000 characters and a JSON object; otherwise raise `LeakTraceError` with a safe message. Errors never echo the input.
+- Payload fields: required non-empty string `tool_name` (at most 256 characters) and object `tool_input`; optional string `session_id` (sanitized with the Claude session rule: characters outside `[A-Za-z0-9_-]` become `_`, max 64, empty becomes `None`), optional string `tool_use_id` (call ID), optional `cwd` string, and optional `tool_response` (any JSON value; absent becomes `None`). Each optional field, when the key is present, must have its stated type: `session_id`, `tool_use_id`, and `cwd` must be strings (including empty strings; `null`, numbers, booleans, arrays, and objects are invalid). If `hook_event_name` is present it must equal `PreToolUse` for pre and `PostToolUse` for post. `cwd` is used only when it names an existing directory; otherwise resolution uses the process cwd. A missing or invalid field raises `LeakTraceError` with a safe message that names the field only, never its value.
+- For pre: create `ToolGuard(source="claude-code", root=<hook cwd or None>)` when no guard is injected, call `check_tool_call(tool_name, tool_input, session_id=<sanitized session>)`, and close an owned guard. For post: call `observe_tool_result(tool_name, tool_input, tool_response, session_id=<sanitized session>, call_id=tool_use_id, cwd=<hook cwd>)` with the same guard lifecycle.
+
+**MCP stdio proxy (`leaktrace.mcp_proxy`)**
+
+`run_mcp_proxy(argv, *, root=None) -> int` runs `argv` as a child process with `shell=False`, piped stdin/stdout, inherited stderr, and unchanged cwd. It resolves `ToolGuard(source="mcp", root=root)` before starting the child. A missing/empty command or spawn failure raises `LeakTraceError` with a safe message that contains no argv or exception detail. The proxy speaks newline-delimited JSON-RPC 2.0 on its own stdin/stdout. Client and server streams are pumped concurrently; lines are limited to 10,000,000 bytes (excluding the trailing newline), blank lines are ignored, and stdout writes are serialized. Protocol messages other than client `tools/call` and matching server results are forwarded byte-for-byte unchanged. On client EOF the child stdin is closed; the proxy waits up to 2 seconds for the child to exit, then terminates it, then kills it after another 2 seconds, and returns the child's exit code (or 1 when terminated by a signal).
+
+- Client-to-server line handling:
+  - Blank lines are ignored. Oversize lines, invalid UTF-8 or invalid JSON, JSON scalars, and JSON arrays (batch requests) are rejected fail-closed and not forwarded: malformed/oversize lines get a JSON-RPC error with `id: null`, code `-32700`, message `Parse error`; scalars and arrays get `id: null`, code `-32600`, message `Invalid Request`. Error messages are static and contain no input.
+  - For a JSON object with `"method":"tools/call"`: derive `tool_name` from `params.name` when it is a non-empty string, else `"unknown"`; scan `params.arguments` when that key is present, otherwise scan `params` (or the whole `params` value). Call `check_tool_call(tool_name, arguments, session_id=None)`. If blocked, do not forward; when the request has `"id"`, send `{"jsonrpc":"2.0","id":<id>,"error":{"code":-32001,"message":<safe LeakBlockedError message>}}`; a blocked notification (no id) is dropped. If the guard raises any other exception, do not forward; when the request has `"id"`, send code `-32603` with message `leaktrace tool guard error`; notifications are dropped. Error responses never include raw arguments or exception details.
+  - For an allowed `tools/call` with an `"id"`, remember `(tool_name, arguments)` keyed by the canonical JSON encoding of the id before forwarding. Forward the original line to the child. Other client JSON objects (including responses to server-initiated requests and notifications) are forwarded unchanged.
+- Server-to-client line handling: forward lines unchanged, except for a JSON object response with `"id"` and no `"method"` whose id matches a remembered tool call. Remove the remembered call. If the response has `"result"` and no `"error"`, call `observe_tool_result(tool_name, arguments, result, call_id=<request id string>, cwd=None)`; use the request id string itself for a string id, otherwise its compact JSON encoding. If observation raises any exception, replace the result with a JSON-RPC error response for the same id with code `-32603` and message `leaktrace tool guard error`; do not forward the result. If observation succeeds or the response is an error, forward the original line. Server-initiated requests, notifications, and other lines pass through. Batch arrays from the server are forwarded unchanged (not inspected).
+
 ## 10. Git, CI, and log scanning
 
 ### 10.1 Git invocation and shared rules
@@ -602,7 +658,7 @@ When a `SemanticGuard` with Ollama requested is passed, each scan unit's text is
 
 ### 11.1 Commands and options
 
-`leaktrace` is a Typer application (`leaktrace.cli:app`) with exactly three commands:
+`leaktrace` is a Typer application (`leaktrace.cli:app`) with exactly five commands:
 
 ```text
 leaktrace init
@@ -611,9 +667,14 @@ leaktrace scan --staged      [--ollama] [--strict]
 leaktrace scan --unpushed    [--ollama] [--strict]
 leaktrace scan --ci --range BASE..HEAD [--ollama] [--strict]
 leaktrace scan --log PATH    [--ollama] [--strict]
+leaktrace agent-hook claude pre-tool-use
+leaktrace agent-hook claude post-tool-use
+leaktrace mcp-guard -- COMMAND [ARGS...]
 ```
 
 - `scan` requires **exactly one** of `--staged`, `--unpushed`, `--ci`, or `--log PATH`. None or more than one is a usage error (exit 2). `--range` is required with `--ci` and rejected with every other mode. `--ollama` enables Ollama for this run. `--strict` only matters when Ollama is requested by `--ollama`, config, or environment.
+- `agent-hook` accepts only agent `claude` and events `pre-tool-use` and `post-tool-use`; any other values are usage errors (exit 2) before stdin is read. It reads the hook JSON payload from stdin.
+- `mcp-guard` requires a non-empty server command (use `--` to separate proxy options from the server command); otherwise it is a usage error (exit 2). Stdout carries only MCP protocol messages.
 - `python -m leaktrace` invokes the same app. Running with no command follows Typer help behavior; unknown commands/options and missing option values are usage errors with exit 2.
 - `scan` never prompts. It must be safe in Git hooks and CI, with no TTY and no color support. Rich output must still be readable as plain text. Honor `NO_COLOR` (Rich does this by default).
 - Findings go to stdout. Warnings and errors go to stderr. A clean scan prints a short clean summary to stdout. Do not print an empty incident panel.
@@ -695,19 +756,35 @@ The helper lives in `forensics.py` (`remediation_for(finding, mode, *, range_spe
 - `log`: `# Remove the secret from <dest> and rotate it.`, `leaktrace scan --log <log_arg>`.
 - Every interpolated path, range, and log argument is shell-quoted with `shlex.quote`. `<dest>` is the finding's `destination_file`. If the same finding repeats across commits, each panel uses its own destination. Comments are intentionally copy-safe; rotate/rewrite steps are instructions, not automatic actions.
 
+### 11.6 Agent tool guard commands
+
+**`leaktrace agent-hook claude EVENT`** (`EVENT` is `pre-tool-use` or `post-tool-use`)
+
+- Invalid agent/event values are usage errors (exit 2) before reading stdin. The command reads the hook JSON payload from stdin, up to 10,000,000 characters, and passes it to `tool_guard.handle_claude_hook` (Section 9.6).
+- `pre-tool-use`: exit 0 with empty stdout and stderr when allowed. A blocked call (`LeakBlockedError`) prints only its safe message to stderr and exits 2; Claude Code treats exit 2 as a block and shows stderr to the agent. Malformed input, configuration/memory errors, and unexpected errors also fail closed with a safe stderr message and exit 2 (unexpected exceptions use the hidden-detail message).
+- `post-tool-use`: exit 0 with empty stdout and stderr after observation. Malformed input or guard failures print a safe message to stderr and exit 1 (Claude Code non-blocking error; the tool already ran); unexpected exceptions use the hidden-detail message and exit 1.
+- Stdout is always empty; stdout never carries JSON decisions in this revision. Hook input payloads, tool arguments, and tool responses are never printed or stored raw. `README.md` documents example Claude Code hook settings; this revision does not write `.claude/settings.json` automatically.
+
+**`leaktrace mcp-guard -- COMMAND [ARGS...]`**
+
+- Validates that a server command is present before resolving the guard; a missing command is a usage error (exit 2). Uses `mcp_proxy.run_mcp_proxy(argv)` and `ToolGuard(source="mcp")` with the default root cwd. Config/guard resolution errors, missing executable/start errors, memory errors, and unexpected errors print a safe stderr message and exit 2 via the CLI error boundary (unexpected errors use the hidden-detail message). No stdout is written by leaktrace itself; only MCP protocol messages from the child or synthesized JSON-RPC error responses go to stdout. The child's stderr is inherited.
+- On a clean child exit, the CLI exits with the child's exit code (a signal termination maps to 1). Warnings and errors never include raw tool arguments, results, or exception details.
+
 ## 12. Security requirements and residual risks
 
 **Zero-plaintext boundary.** leaktrace guarantees that its own database, WAL/SHM files, logs, errors, and CLI output contain no raw secret. It does not encrypt or clean the original sources: `.env` files, Claude Code transcripts, Git objects, CI artifacts, and logs remain plaintext under their own controls. The provenance DB stores exact SHA-256 hashes, domain-separated n-gram hashes, and deliberate 8-character previews (first 4 and last 4, or `****`). It is not encrypted and can be read by the same user and by anyone who obtains the file. SHA-256 hashes of weak or guessable secrets can be brute-forced offline; 0600 file permissions, 0700 state directories, and TTL expiry reduce exposure but do not remove this risk. Do not commit `.leaktrace/`.
 
 **Local metadata.** File-access events store sensitive filenames and session/turn references, not contents. `claude_scope="repo"` limits which transcripts enter local memory; `all` is an explicit broader choice. TTL applies to access events and fingerprints. A missing Claude directory and unsupported or unrelated files are never treated as errors that block work.
 
+**Live agent tool guard.** Tool-call arguments are checked deterministically and against provenance memory before a hook allows the call or the MCP proxy forwards it. Local path metadata is exempted only for exact local-file tool names and single local-path tokens; URLs and other values in path-named fields are scanned. The guard does not inspect or alter ordinary assistant text, direct network calls made by a tool after it starts, or tool arguments sent outside the supported hook/MCP entry points. Tool results and `.env` auto-indexing can put secrets into provenance memory, but only as hashes, masks, and metadata; raw values remain in the agent/tool process memory and in whatever context the agent keeps. The Claude hook adapter trusts hook fields for tool name, input, result, and cwd but never prints them, and fails closed on pre-tool-use errors. The MCP proxy supports stdio JSON-RPC `tools/call` only, rejects malformed/oversize/batch client lines, stores allowed call arguments briefly in process memory until the matching response arrives, and replaces results with a generic error if result observation fails. An agent that never routes tool calls through the hook or proxy, a server reached over HTTP/SSE instead of stdio, and MCP server stderr or the agent's own logs are outside leaktrace's control. Arbitrary low-entropy secrets from non-`.env` files that the detector does not recognise are not indexed and cannot create partial lineage.
+
 **Network.** The only network destination is the configured Ollama base URL, validated as loopback before use. Requests ignore proxy environment variables, do not follow redirects, and contain deterministically redacted text. Ollama itself and its logs are outside leaktrace's control; run a trusted local instance. Model output is untrusted input to the JSON parser, is length-limited, and is redacted before display. No telemetry, update checks, or provider validation calls exist.
 
 **Subprocesses.** Git is invoked without a shell. Only validated commit SHAs and refs generated by Git are reused. Range input is validated before use. Environment variables set `LC_ALL=C` and `GIT_TERMINAL_PROMPT=0`; no fetch, push, or remote Git operation runs during scans. Remediation commands are printed only and never executed. Hook installation writes only static scripts and refuses unmanaged hooks.
 
-**Resource bounds.** Enforce the decode depth and attempt budgets, URL-value budget, Base64 blob cap, env file size cap, Claude file size and file count caps, log size cap, JSON nesting cap, and 12,000-character semantic blocks. Directory log scans skip binary, symlinked, and oversized entries with warnings; a skipped artifact could contain a leak, so inspect warnings in CI. Explicit single-file inputs fail closed.
+**Resource bounds.** Enforce the decode depth and attempt budgets, URL-value budget, Base64 blob cap, env file size cap, Claude file size and file count caps, log size cap, JSON nesting cap, and 12,000-character semantic blocks. Directory log scans skip binary, symlinked, and oversized entries with warnings; a skipped artifact could contain a leak, so inspect warnings in CI. Explicit single-file inputs fail closed. Claude hook stdin is capped at 10,000,000 characters; MCP proxy lines are capped at 10,000,000 bytes excluding the trailing newline; tool argument/result extraction uses the Section 9.2 depth cap of 32 and JSON string cap of 2,000,000 characters.
 
-**Known v0.1 limitations.** Inbound guard traffic is indexed and allowed (D-05). `block_outbound=false` bypasses outbound checks by design. Windowed streaming can release a prefix of a secret longer than the holdback; buffer mode is the safe default. CI mode checks the net diff, so a secret added and removed inside the range is not reported there. Unpushed mode skips merge commits. Raw `.env` values shorter than 4 characters are not indexed, and short secrets below the n-gram run threshold have no partial lineage. The semantic layer is a probabilistic classifier, not a guarantee, and is disabled by default. leaktrace does not rotate credentials; rotation remains a manual step after exposure.
+**Known v0.1 limitations.** Inbound guard traffic is indexed and allowed (D-05). `block_outbound=false` bypasses outbound checks by design. Windowed streaming can release a prefix of a secret longer than the holdback; buffer mode is the safe default. CI mode checks the net diff, so a secret added and removed inside the range is not reported there. Unpushed mode skips merge commits. Raw `.env` values shorter than 4 characters are not indexed, and short secrets below the n-gram run threshold have no partial lineage. The semantic layer is a probabilistic classifier, not a guarantee, and is disabled by default. leaktrace does not rotate credentials; rotation remains a manual step after exposure. The live tool guard blocks only secret values in tool-call arguments; it does not redact or rewrite arguments, does not block reading sensitive files, and depends on detector coverage for secrets returned from non-`.env` files. Tool arguments are scanned per extracted field, so a known secret split into fragments shorter than the n-gram size or spread across separate fields can evade partial matching. It has no semantic layer. Claude Code hooks need manual configuration and `leaktrace` on `PATH`; `mcp-guard` covers stdio MCP servers only, not HTTP/SSE transports or non-`tools/call` traffic, and rejects JSON-RPC batch arrays from clients rather than inspecting them.
 
 ## 13. Testing and verification contract
 
@@ -730,8 +807,9 @@ The helper lives in `forensics.py` (`remediation_for(finding, mode, *, range_spe
 | `tests/test_indexers.py` | Env: `.env`, `.env.local`, nested files, export/quotes/comments, line numbers, template skip, skipped directories, symlink skip, size-limit error, sensitive-key short values, idempotent re-index. Claude: missing directory empty; JSONL and JSON formats; malformed line; session/turn locations; sanitized session ID; repo scope includes matching cwd and excludes other repo and unknown-hint files; `all` includes everything; settings/credential files and symlinks skipped; access events for sensitive Read/Write paths only; non-sensitive paths ignored; access event TTL. |
 | `tests/test_forensics.py` | Finding assembly from seeded memory: exact, partial, and unmatched matches; ordering; offset-to-line mapping; semantic-to-finding conversion; remediation strings for every mode including `guard`; file-access lineage attaches to matching `ENV_FILE` and same-session `CLAUDE_CODE` origins, and does not attach on session, path, or expiry mismatch. |
 | `tests/test_guard.py` | Sync, async, and method decoration preserves metadata; nested dict/list/message/tool-call extraction and JSON-encoded argument extraction; inbound secret recorded under `RUNTIME_INPUT`, `RAG_DOC`, or `TOOL_CALL` with `guard:` location and allowed through; outbound exact, partial, and unmatched deterministic leaks block with safe lineage; clean calls return unchanged; `block_outbound=false` bypass; `ollama=False` disables config-enabled Ollama; mocked semantic prompt-injection block inbound and semantic leak block outbound; strict unavailable raises `SemanticUnavailableError`; sync and async generator buffer mode blocks split secrets before first yielded chunk; buffer mode preserves chunk boundaries on clean streams; window mode catches a secret within holdback; non-string chunk raises; generator exception propagates; exception text/repr has no raw secret; env auto-index once. |
+| `tests/test_tool_guard.py` | `ToolGuard` auto env indexing, nested/JSON argument extraction, clean allow, deterministic/partial blocking with safe errors and guard remediation, local path-field exemption and URL/non-local path-field scanning for read-like/web tool names, result indexing as `TOOL_CALL`, sensitive read/write access events, non-sensitive/template paths ignored, `TOOL_CALL` file-access attachment, Claude hook parsing/validation (including present non-string optional fields), and zero-plaintext checks of DB/WAL and errors. Claude hook CLI: pre block exit 2 with masked stderr/no stdout, clean exit 0, post observation then later block with `TOOL_CALL` lineage, malformed/invalid-field pre exit 2 and post exit 1, invalid agent/event exit 2. Real fake MCP stdio server via subprocess: clean forwarding, blocked shell call returns `-32001` with no server-side call, result from sensitive read indexed and later blocked, malformed/oversize/batch rejection, child start failure exit 2; direct proxy tests for blocked notification drop, internal guard error `-32603`, and observation failure replacing a result with `-32603`; raw secrets absent from stderr, synthesized error responses, and DB/WAL (forwarded server results keep their own bytes). |
 | `tests/test_git_scanner.py` | Real temporary repos. Staged added-line detection and file:line mapping, removed-only secret not flagged, unborn branch works. Unpushed with a remote: only new commits flagged; without remote: all non-merge commits plus warning; no commits clean with warning. CI range: only PR-introduced changes; base content and deletions ignored; merge-base behavior; invalid range errors. Log file and recursive directory: detection, line numbers; directory binary/symlink/oversize skip warnings; empty directory; explicit missing/unreadable/oversize/binary file errors. Env auto-index lineage `ENV_FILE .env:<line>` attaches in CLI or seeded scanner tests. Partial lineage, commit field, multi-hunk mapping, and ordering. |
-| `tests/test_cli.py` | `init` creates config/dir/DB, adds `.gitignore` once, is idempotent, preserves existing config, and respects an existing custom `memory.db_path` or `LEAKTRACE_DB_PATH`. `install-hooks` writes executable hooks with exact commands, is idempotent, refuses unmanaged hooks without changes, fails outside Git. Real `git commit` is blocked by pre-commit on a staged secret and succeeds when clean. Real `git push` to a temporary bare remote is blocked by pre-push on an unpushed secret and succeeds when clean. Exit codes 0/1/2 for all modes. Mocked-unavailable Ollama without `--strict` warns and completes deterministically; with `--strict` exits 2. Stub loopback Ollama success path prints a semantic finding. Panel contains Secret Type, Masked Value, Destination, Origin Trace, and Remediation; Rich markup in paths is escaped; stdout, stderr, and captured logs contain no raw secret. |
+| `tests/test_cli.py` | `init` creates config/dir/DB, adds `.gitignore` once, is idempotent, preserves existing config, and respects an existing custom `memory.db_path` or `LEAKTRACE_DB_PATH`. `install-hooks` writes executable hooks with exact commands, is idempotent, refuses unmanaged hooks without changes, fails outside Git. Real `git commit` is blocked by pre-commit on a staged secret and succeeds when clean. Real `git push` to a temporary bare remote is blocked by pre-push on an unpushed secret and succeeds when clean. Exit codes 0/1/2 for all modes. Mocked-unavailable Ollama without `--strict` warns and completes deterministically; with `--strict` exits 2. Stub loopback Ollama success path prints a semantic finding. Panel contains Secret Type, Masked Value, Destination, Origin Trace, and Remediation; Rich markup in paths is escaped; stdout, stderr, and captured logs contain no raw secret. Help lists exactly five commands; missing or invalid `agent-hook`/`mcp-guard` usage exits 2. |
 
 **Live CLI dry run (required at the end)**
 
@@ -742,6 +820,7 @@ Run the installed CLI against a temporary Git repository with synthetic secrets,
 3. A committed unpushed secret and/or a CI range scan with an origin trace.
 4. A `--log` scan of a Markdown image exfiltration line, and a guard example where `@trace_guard` raises `LeakBlockedError` with masked lineage.
 5. SQLite, WAL/SHM, and captured logs checked for the raw synthetic secrets; none present.
+6. Live agent guard checks: `leaktrace agent-hook claude pre-tool-use` blocks a synthetic secret in a Bash payload with exit 2 and masked stderr; a `PostToolUse` read of a sensitive file makes a later `WebFetch` payload with that secret block with `TOOL_CALL` lineage; `leaktrace mcp-guard -- <fake stdio server>` forwards a clean call and returns a `-32001` error for a secret-bearing `tools/call` without forwarding it. Check DB/WAL and captured output for raw secrets.
 
 **Acceptance checklist**
 
@@ -750,6 +829,7 @@ Run the installed CLI against a temporary Git repository with synthetic secrets,
 - [x] Commands, flags, defaults, exit codes, and output fields match this spec.
 - [x] Zero-plaintext tests and live checks pass.
 - [x] `SPEC.md`, `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` agree; README and MIT LICENSE exist and are accurate.
+- [x] Live agent tool guard follow-up (2026-12-27): `ToolGuard`, `agent-hook`, and `mcp-guard` match Sections 9.6 and 11.6; tests and the live dry run pass with zero raw secrets in DB, WAL, and output.
 
 ## 14. Delivery order
 
@@ -758,9 +838,11 @@ Run the installed CLI against a temporary Git repository with synthetic secrets,
 3. **Step 3 — runtime, forensics, and indexers:** update both indexers and `semantic.py`; add `forensics.py`, `stream_buffer.py`, and `guard.py`; add `test_indexers.py`, `test_semantic.py`, `test_forensics.py`, and `test_guard.py`. This restores a working `import leaktrace`; run the full suite for Steps 2 and 3 here.
 4. **Step 4 — scanner and interface:** add `git_scanner.py` and `cli.py`; add hook installation and remediation; add README and LICENSE; add scanner and CLI tests, including real temporary Git hook runs.
 5. **Step 5 — verification:** run the complete test suite, execute the live dry run, verify zero-plaintext on every artifact, and report exact results. Update docs if any contract detail changed.
+6. **Step 6 — live agent tool guard follow-up (added 2026-12-27):** add `tool_guard.py`, `mcp_proxy.py`, the `agent-hook` and `mcp-guard` commands, and `tests/test_tool_guard.py`; update agent docs and README; run the full suite and the live dry run including the new checks.
 
 ## 15. Change control
 
 - This file is the single source of truth. If implementation reveals a conflict or an unworkable rule, stop, describe the conflict, and update this file before changing behavior. Do not silently drift.
 - When a locked decision, API, schema, CLI behavior, or test requirement changes, update `SPEC.md` first, then `AGENTS.md`, `CLAUDE.md`, and `.cursor/rules/leaktrace.mdc` in the same change. Update `README.md` when user-facing behavior or limits change.
 - Version stays `0.1.0` for this contract unless the user asks to bump it. New provider signatures, keyed hashing, remote Ollama, extra commands, JSON output, or database encryption require an explicit spec revision and user approval.
+- Revision 2026-12-27: the user requested the live agent tool guard follow-up. This revision adds D-17, Sections 9.6 and 11.6, commands `agent-hook` and `mcp-guard`, and keeps version `0.1.0`.

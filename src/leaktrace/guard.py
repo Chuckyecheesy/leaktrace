@@ -155,6 +155,11 @@ def extract_return_fields(result: Any) -> list[tuple[str, str]]:
     return list(_walk_text(result, "return", depth=0, visited=set()))
 
 
+def extract_value_fields(value: Any, base_path: str = "value") -> list[tuple[str, str]]:
+    """Return deterministic ``(path, text)`` pairs for an arbitrary guarded value."""
+    return list(_walk_text(value, base_path, depth=0, visited=set()))
+
+
 def _stable_function_name(func: Callable[..., Any]) -> str:
     module = getattr(func, "__module__", None) or "unknown"
     qualname = (
