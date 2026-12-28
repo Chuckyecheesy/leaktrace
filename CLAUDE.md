@@ -32,5 +32,6 @@ leaktrace is a local-first Stateful AI Guardrail and Leak Forensics tool in Pyth
 - Focused check: `uv run pytest tests/test_memory_store.py -q`
 - Full check: `uv run pytest`
 - CLI check: `uv run leaktrace --help`
+- CI: `.github/workflows/ci.yml` runs `uv sync --locked --extra dev` and `uv run pytest` on Python 3.13 for every push and pull request.
 
 Fix the cause of a failure. Never weaken or skip a test. Before finishing, report which checks ran, their results, and anything not checked.

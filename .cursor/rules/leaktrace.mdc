@@ -31,6 +31,7 @@ Read `SPEC.md` before changing code. It is the canonical contract. If this rule 
 - Python 3.11+ only. Use `uv`, not the system Python 3.9.
 - Setup: `uv sync --extra dev`.
 - Tests: `uv run pytest`. The suite must pass completely before an implementation milestone is reported done (Step 1 is docs-only and adds no suite).
+- CI: `.github/workflows/ci.yml` runs `uv sync --locked --extra dev` and `uv run pytest` on Python 3.13 for every push and pull request.
 - Run a focused test for changed logic, then the full suite for milestones.
 - Never weaken a test or hide an error to get a green run. Fix the cause.
 

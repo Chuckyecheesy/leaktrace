@@ -107,6 +107,7 @@ leaktrace/
 ├── CLAUDE.md                         # Claude Code project instructions
 ├── .cursor/rules/leaktrace.mdc       # Cursor always-apply rule
 ├── .gitignore                        # exists; ignore .leaktrace/ state, not .leaktrace.toml
+├── .github/workflows/ci.yml          # GitHub Actions: run tests on pushes and pull requests
 ├── src/leaktrace/
 │   ├── __init__.py                   # exists; public exports, __version__
 │   ├── __main__.py                   # exists; python -m leaktrace
@@ -822,6 +823,7 @@ The helper lives in `forensics.py` (`remediation_for(finding, mode, *, range_spe
 **Environment and isolation**
 
 - Run tests with `uv run pytest` after `uv sync --extra dev`. The system Python 3.9 is not used.
+- GitHub Actions CI (`.github/workflows/ci.yml`) runs `uv sync --locked --extra dev` and then `uv run pytest` on Python 3.13 for every push and pull request, with read-only repository permissions.
 - Tests use only synthetic secrets shaped to match detector rules, created in fixtures. They must never read the real `~/.claude`, real `.env` files, real environment secrets, or the network. Use `tmp_path`; isolate `HOME`, `XDG_CONFIG_HOME`, and `LEAKTRACE_*` variables for subprocesses.
 - Use `httpx.MockTransport` for `OllamaSemanticAnalyzer`/`SemanticGuard` tests. For a CLI `--ollama` success path, use a stub HTTP server bound to `127.0.0.1` on an ephemeral port, or an injected transport. No test may depend on a running Ollama install.
 - Real Git tests create repositories under `tmp_path` with fixed `user.name`, `user.email`, and `init.defaultBranch=main`. Hook execution tests prepend the active environment's script directory (`Path(sys.executable).parent`, where the `leaktrace` console script lives) to `PATH` so the static hook finds the executable. Pushes go only to a temporary bare repository under `tmp_path`.
@@ -890,3 +892,4 @@ Run the installed CLI against a temporary Git repository with synthetic secrets,
 - Revision 2026-12-27 (shell side-effect guard): D-19 adds bounded lexical shell flow analysis to `ToolGuard.check_tool_call` so shell-like tools block sensitive-file-to-network flows (inline uploads, pipelines, redirections, substitutions, nested `bash -c`, variables, and tainted temp files) with a safe `SHELL_EXFILTRATION` finding, without reading files or storing raw values (Sections 2, 9.6, 12, 13, and 14).
 - Revision 2026-12-27 (shell guard module split): the bounded shell side-effect analyzer and safe `SHELL_EXFILTRATION` finding construction move from `tool_guard.py` to `shell_guard.py`; `tool_guard.py` calls `shell_guard.py`, and the unused shell analysis file-taint result plumbing is removed (Sections 2, 3, 4, and 9.6).
 - Revision 2026-12-28 (hook result masking and sensitive-read gate): D-20 adds opt-in `agent-hook claude post-tool-use --mask-results` with shape-preserving `updatedToolOutput` and a static `continue:false` fail-closed stop on mask-path errors, plus opt-in `--block-sensitive-reads` on `agent-hook claude pre-tool-use` and `mcp-guard` with a safe `SENSITIVE_FILE_READ` finding and lexical shell sensitive-read detection from `shell_guard.py` (Sections 2, 3, 4, 9.6, 11.1, 11.6, 12, 13, and 14). Local path metadata in result fields of known local-file tools is entropy-exempt like argument path metadata, so `mask_tool_result(..., tool_name=...)` preserves `filePath` metadata while still masking signatures and provenance. The mask hook emits the static stop decision for oversized or unreadable stdin, mapping-key paths are structurally escaped so path exemptions cannot be spoofed, and secret-bearing file-access paths are sanitized before storage (Sections 6.1, 6.4, 8.3, 9.6, 11.6, and 12).
+- Revision 2026-12-28 (CI workflow): add `.github/workflows/ci.yml` to run `uv sync --locked --extra dev` and `uv run pytest` on Python 3.13 for every push and pull request (Sections 4 and 13).

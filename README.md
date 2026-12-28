@@ -564,6 +564,9 @@ uv run pytest
 uv run leaktrace --help
 ```
 
+GitHub Actions runs `uv sync --locked --extra dev` and `uv run pytest` on
+Python 3.13 for every push and pull request (`.github/workflows/ci.yml`).
+
 `SPEC.md` is the canonical contract. `AGENTS.md`, `CLAUDE.md`, and
 `.cursor/rules/leaktrace.mdc` point to it. Use only synthetic secrets in tests
 and never read the real `~/.claude` or real `.env` files.

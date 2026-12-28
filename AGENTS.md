@@ -40,6 +40,7 @@ The provenance memory is SQLite in WAL mode. It stores hashes, masked previews, 
 - Run all tests: `uv run pytest`.
 - Run a focused test while iterating: `uv run pytest tests/test_detector.py -q`.
 - CLI sanity check: `uv run leaktrace --help`.
+- CI: `.github/workflows/ci.yml` runs `uv sync --locked --extra dev` and `uv run pytest` on Python 3.13 for every push and pull request.
 - The milestone is complete only when `uv run pytest` passes completely and the live CLI dry run in `SPEC.md` Section 13 has been run with synthetic secrets.
 - Fix failing causes. Never skip, weaken, or delete a test to get a pass. Report exactly which checks ran and which did not.
 
