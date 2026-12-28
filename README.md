@@ -238,19 +238,28 @@ memory and masking rules as `@trace_guard` and never calls Ollama.
   The analyzer is lexical and quote-aware: it handles pipelines, input/output
   redirections, here-strings, command, backtick, and process substitutions
   (including output process substitutions such as `>(curl -d @- ...)`),
-  nested shell `-c`, groups, common wrappers (`env`, `sudo`, `command`,
-  `exec`, `nohup`, `time`, `nice`, `timeout`, `busybox`), simple
-  literal/tainted variables, `read`, `env`/`printenv`, tainted temp files, and
-  `/dev/tcp`/`/dev/udp` output targets. It never reads the referenced files,
-  resolves symlinks, alters arguments, or records blocked calls. An unsafe
-  shell field blocks with a safe `SHELL_EXFILTRATION` finding whose masked
-  value is `n/a (shell side effect)`; no command text or path appears in the
-  finding or error. Reading `.env` locally (`cat .env`, `cat .env | grep KEY`),
-  using template or non-sensitive files, and plain requests without tainted
-  input are allowed. Literal secrets are still reported by the normal
-  detector. Commands longer than 200,000 characters, more than 128 active
-  substitutions, nested groups or `-c` scripts deeper than 8 levels, and
-  malformed shell syntax fail closed.
+  nested shell `-c`, groups, common wrappers (`builtin`, `env`, `sudo`,
+  `command`, `exec`, `nohup`, `time`, `nice`, `timeout`, `busybox`), simple
+  literal/tainted variables, `read` (including `-u`), `mapfile`/`readarray`,
+  `env`/`printenv`, tainted temp files, heredocs and here-strings, `xargs`,
+  `find -exec`/`-execdir`/`-ok`/`-okdir`, `eval`/`source`, named encoder and
+  archive outputs (`dd of=`, `openssl -out`, gzip/bzip2/xz suffix outputs,
+  zip, tar, 7z, xxd, including archives of `.` or trailing-slash directories),
+  basic extra input file descriptors, sensitive/tainted globs, brace-expanded
+  paths, ANSI-C quoting (`$'...'`), `for`/`while`/`until` loops, leading
+  `if`/`then`/`elif`/`else`/`!` keywords, and `/dev/tcp`/`/dev/udp` output
+  targets. It never reads the referenced files, resolves symlinks, alters
+  arguments, or records blocked calls. An unsafe shell field blocks with a
+  safe `SHELL_EXFILTRATION` finding whose masked value is `n/a (shell side
+  effect)`; no command text or path appears in the finding or error. Reading
+  `.env` locally (`cat .env`, `cat .env | grep KEY`), using template or
+  non-sensitive files, and plain requests without tainted input are allowed.
+  Literal secrets are still reported by the normal detector. Commands longer
+  than 200,000 characters, more than 128 active substitutions, more than 64
+  analyzed loop-body passes, nested groups, loops, recursive target commands,
+  or `-c`/`eval`/`source` scripts deeper than 8 levels, unterminated or
+  dynamic-delimiter heredocs, unmatched loop keywords, and malformed shell
+  syntax fail closed.
 - **Tool results are inbound.** Results are never blocked. Detected secrets
   in results are stored as `TOOL_CALL` provenance (hashes and masks only), and
   sensitive file reads/writes (`Read`, `Write`, `Edit`, `MultiEdit`,
@@ -396,10 +405,15 @@ read-like tools and recognized shell readers of sensitive local files before
 they run. It is lexical, does not resolve symlinks, and does not cover
 arbitrary interpreters or unknown readers. Shell flow analysis is conservative and
 lexical: it can block commands that would not send secret bytes, applies only
-to shell-like tools and command-named fields, and does not model heredoc
-bodies, `eval`, `source`, shell functions, aliases, parameter indirection,
-globs, loops, `xargs`, `find -exec`, extra file descriptors, or arbitrary
-interpreters and encoders. Each argument string is scanned separately, so a
+to shell-like tools and command-named fields, and does not fully model shell
+functions, aliases, parameter or environment-variable indirection, full
+`if`/`case` grammar, arbitrary interpreters or encoders, output-fd duplication
+to network processes, or every command outside the recognized reader/sink
+patterns. Named heredocs, `xargs`, `find -exec`, `eval`/`source`, encoder
+outputs, basic input fds, globs, and loops are modeled as described above;
+directory archives named without `.` or a trailing slash and command-level
+brace expansion are not modeled.
+Each argument string is scanned separately, so a
 known secret split into fragments shorter than the n-gram size or across
 separate fields is not matched partially. MCP result masking is opt-in, covers stdio server `result`
 or `error` payloads, and relies on the same detector and provenance coverage;
@@ -530,7 +544,13 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   a safe `SHELL_EXFILTRATION` finding even when no secret text is in the
   arguments. This analysis never reads files, resolves symlinks, or executes
   commands; it is conservative and does not cover every shell construct or
-  arbitrary interpreter/encoder. Local path metadata is exempted only for exact local-file tool
+  arbitrary interpreter/encoder. It models heredocs and here-strings, `xargs`,
+  `find -exec`/`-execdir`/`-ok`/`-okdir`, `eval`/`source`, named encoder and
+  archive outputs, basic extra input file descriptors, sensitive/tainted globs,
+  `for`/`while`/`until` loops, `read -u`/`mapfile`/`readarray` fd reads,
+  `builtin` wrappers, brace-expanded and ANSI-C paths, and leading
+  `if`/`then`/`elif`/`else`/`!` keywords; over-limit or malformed input fails
+  closed. Local path metadata is exempted only for exact local-file tool
   names and single local-path tokens, in arguments and in results of known
   local-file tools; URLs and other values in path-named fields are scanned. The guard does not inspect ordinary assistant text,
   direct network calls made by a tool after it starts, or tool calls sent
@@ -578,11 +598,13 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   Opt-in `--block-sensitive-reads` blocks read-like tools and recognized shell
   readers of sensitive local files before they run; it is lexical, does not
   resolve symlinks, and does not cover arbitrary interpreters or unknown
-  readers. Shell side-effect analysis is lexical and conservative:
-  heredoc bodies, `eval`, `source`, functions, aliases, globs, loops, `xargs`,
-  `find -exec`, extra file descriptors, unknown interpreters or encoders, and
-  non-shell tools that read files and make network calls are not fully
-  modeled. Opt-in MCP result masking is off by default, covers
+  readers. Shell side-effect analysis is lexical and conservative: shell
+  functions, aliases, parameter and environment-variable indirection, full
+  `if`/`case` grammar, arbitrary interpreters or encoders, output-fd duplication
+  to network processes, and non-shell tools that read files and make network
+  calls are not fully modeled; directory archives named without `.` or a
+  trailing slash and command-level brace expansion are also residual gaps.
+  Opt-in MCP result masking is off by default, covers
   stdio server `result`/`error` payloads, and relies on the same detector and
   provenance coverage (short or unrecognised secrets below the n-gram
   threshold can pass). In mask mode, malformed server lines, batch arrays,
@@ -605,8 +627,8 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   log size cap, 12,000-character semantic blocks, hook stdin cap (10,000,000
   characters), MCP line cap (10,000,000 bytes excluding newline), tool
   extraction depth/JSON string caps, and shell analysis caps (200,000
-  characters per field, 8 nested levels, 128 substitutions per field) bound
-  worst-case work.
+  characters per field, 8 nested levels, 128 substitutions per field, and 64
+  analyzed loop-body passes per field) bound worst-case work.
 
 ## Development
 
