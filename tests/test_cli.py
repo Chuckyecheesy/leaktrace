@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -23,12 +24,17 @@ LONG_SECRET = "Zt9Qw3Er8Ty2Ui7Op4As6Df1Gh5Jk0LmNp2Rs5Tu8VwXa7Bc"
 
 runner = CliRunner()
 ENV = {"COLUMNS": "240", "NO_COLOR": "1"}
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _invoke(args: list[str], **kwargs):
     env = dict(ENV)
     env.update(kwargs.pop("env", {}) or {})
     return runner.invoke(app, args, env=env, **kwargs)
+
+
+def _plain(text: str) -> str:
+    return " ".join(_ANSI_SGR.sub("", text).split())
 
 
 def _git(repo: Path, *args: str, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -86,24 +92,26 @@ def test_help_lists_exactly_five_commands(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = _invoke(["--help"])
     assert result.exit_code == 0
-    out = " ".join(result.stdout.split())
+    out = _plain(result.stdout)
     for command in ("init", "install-hooks", "scan", "agent-hook", "mcp-guard"):
         assert command in out
     scan_help = _invoke(["scan", "--help"])
     assert scan_help.exit_code == 0
-    scan_out = " ".join(scan_help.stdout.split())
+    scan_out = _plain(scan_help.stdout)
     for option in ("--staged", "--unpushed", "--ci", "--range", "--log", "--ollama", "--strict"):
         assert option in scan_out
     agent_help = _invoke(["agent-hook", "--help"])
     assert agent_help.exit_code == 0
-    assert "AGENT" in agent_help.stdout and "EVENT" in agent_help.stdout
-    assert "--mask-results" in agent_help.stdout
-    assert "--block-sensitive-reads" in agent_help.stdout
+    agent_out = _plain(agent_help.stdout)
+    assert "AGENT" in agent_out and "EVENT" in agent_out
+    assert "--mask-results" in agent_out
+    assert "--block-sensitive-reads" in agent_out
     mcp_help = _invoke(["mcp-guard", "--help"])
     assert mcp_help.exit_code == 0
-    assert "MCP" in mcp_help.stdout
-    assert "--mask-results" in mcp_help.stdout
-    assert "--block-sensitive-reads" in mcp_help.stdout
+    mcp_out = _plain(mcp_help.stdout)
+    assert "MCP" in mcp_out
+    assert "--mask-results" in mcp_out
+    assert "--block-sensitive-reads" in mcp_out
 
 
 def test_usage_errors_exit_two(tmp_path, monkeypatch):
