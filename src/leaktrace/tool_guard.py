@@ -32,19 +32,28 @@ from .forensics import (
     MAX_VALUE_DEPTH,
     build_findings,
     normalize_workspace_path,
+    remediation_for,
+    sanitize_file_access_path,
     select_partial_matches,
 )
 from .guard import extract_value_fields
 from .indexers.claude_indexer import is_sensitive_path, sanitize_session_key
 from .indexers.env_indexer import EnvIndexer
 from .memory_store import ProvenanceMemory, secret_sha256
-from .models import ForensicFinding, SourceType
+from .models import ForensicFinding, MatchKind, SourceType
+from .shell_guard import (
+    is_shell_command_field,
+    is_shell_tool,
+    shell_command_risks,
+    shell_exfiltration_finding,
+)
 
 __all__ = [
     "ClaudeHookEvent",
     "MAX_HOOK_INPUT_CHARS",
     "ToolGuard",
     "handle_claude_hook",
+    "mask_stop_decision",
     "parse_claude_hook_input",
 ]
 
@@ -55,8 +64,14 @@ _MAX_TOOL_NAME_CHARS = 256
 _SOURCE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _LABEL_BAD_RE = re.compile(r"[^A-Za-z0-9_.-]")
 _BLOCKED_REASON = "Agent tool call blocked"
+_READ_BLOCKED_REASON = "Sensitive file read blocked"
+_MASK_STOP_REASON = (
+    "leaktrace stopped the turn because tool output could not be masked safely."
+)
 _PATH_KEYS = (
     "file_path",
+    "filePath",
+    "filepath",
     "notebook_path",
     "path",
     "paths",
@@ -182,11 +197,15 @@ def _finding_key(finding: ForensicFinding) -> tuple[Any, ...]:
 
 
 def _mask_text(
-    text: str, *, detector: Detector, memory: ProvenanceMemory
+    text: str,
+    *,
+    detector: Detector,
+    memory: ProvenanceMemory,
+    include_entropy: bool = True,
 ) -> tuple[str, bool]:
     if not text:
         return text, False
-    candidates = detector.detect(text)
+    candidates = detector.detect(text, include_entropy=include_entropy)
     spans: list[tuple[int, int, str]] = [
         (candidate.start, candidate.end, candidate.masked_preview)
         for candidate in candidates
@@ -220,9 +239,22 @@ def _mask_text(
 
 
 def _mask_string(
-    value: str, *, detector: Detector, memory: ProvenanceMemory, depth: int
+    value: str,
+    *,
+    detector: Detector,
+    memory: ProvenanceMemory,
+    depth: int,
+    include_entropy: bool = True,
+    path: str = "result",
+    local_file_tool: bool = False,
+    preserve_keys: bool = False,
 ) -> tuple[str, bool]:
-    direct, direct_changed = _mask_text(value, detector=detector, memory=memory)
+    direct, direct_changed = _mask_text(
+        value,
+        detector=detector,
+        memory=memory,
+        include_entropy=include_entropy,
+    )
     stripped = value.lstrip()
     if not stripped or stripped[0] not in "{[":
         return direct, direct_changed
@@ -237,7 +269,13 @@ def _mask_string(
     if not isinstance(decoded, (dict, list)):
         return direct, direct_changed
     nested, nested_changed = _mask_result_value(
-        decoded, detector=detector, memory=memory, depth=depth + 1
+        decoded,
+        detector=detector,
+        memory=memory,
+        depth=depth + 1,
+        preserve_keys=preserve_keys,
+        path=f"{path}<json>",
+        local_file_tool=local_file_tool,
     )
     if not nested_changed:
         return direct, direct_changed
@@ -251,24 +289,55 @@ def _mask_string(
 
 
 def _mask_result_value(
-    value: Any, *, detector: Detector, memory: ProvenanceMemory, depth: int
+    value: Any,
+    *,
+    detector: Detector,
+    memory: ProvenanceMemory,
+    depth: int,
+    preserve_keys: bool = False,
+    path: str = "result",
+    local_file_tool: bool = False,
 ) -> tuple[Any, bool]:
     if depth > MAX_VALUE_DEPTH:
         raise LeakTraceError("Cannot mask tool result")
     if isinstance(value, str):
-        return _mask_string(value, detector=detector, memory=memory, depth=depth)
+        entropy_exempt = _is_entropy_exempt_path_field(
+            path, value, local_file_tool=local_file_tool
+        )
+        return _mask_string(
+            value,
+            detector=detector,
+            memory=memory,
+            depth=depth,
+            include_entropy=not entropy_exempt,
+            path=path,
+            local_file_tool=local_file_tool,
+            preserve_keys=preserve_keys,
+        )
     if isinstance(value, dict):
         changed = False
         items: list[tuple[Any, Any]] = []
         for key, item in value.items():
             if isinstance(key, str):
                 masked_key, key_changed = _mask_string(
-                    key, detector=detector, memory=memory, depth=depth
+                    key,
+                    detector=detector,
+                    memory=memory,
+                    depth=depth,
+                    path=f"{path}[key]",
                 )
+                if key_changed and preserve_keys:
+                    raise LeakTraceError("Cannot mask tool result safely")
             else:
                 masked_key, key_changed = key, False
             masked_item, item_changed = _mask_result_value(
-                item, detector=detector, memory=memory, depth=depth + 1
+                item,
+                detector=detector,
+                memory=memory,
+                depth=depth + 1,
+                preserve_keys=preserve_keys,
+                path=f"{path}[{json.dumps(key, ensure_ascii=False)}]",
+                local_file_tool=local_file_tool,
             )
             changed = changed or key_changed or item_changed
             items.append((masked_key, masked_item))
@@ -278,9 +347,15 @@ def _mask_result_value(
     if isinstance(value, (list, tuple)):
         changed = False
         items = []
-        for item in value:
+        for index, item in enumerate(value):
             masked_item, item_changed = _mask_result_value(
-                item, detector=detector, memory=memory, depth=depth + 1
+                item,
+                detector=detector,
+                memory=memory,
+                depth=depth + 1,
+                preserve_keys=preserve_keys,
+                path=f"{path}[{index}]",
+                local_file_tool=local_file_tool,
             )
             changed = changed or item_changed
             items.append(masked_item)
@@ -290,17 +365,43 @@ def _mask_result_value(
     return value, False
 
 
-def _iter_path_values(arguments: Any) -> list[str]:
+def _iter_path_fields(arguments: Any) -> list[tuple[str, str]]:
     if not isinstance(arguments, dict):
         return []
-    values: list[str] = []
+    values: list[tuple[str, str]] = []
     for key in _PATH_KEYS:
         raw = arguments.get(key)
         if isinstance(raw, str):
-            values.append(raw)
+            values.append((f'arguments["{key}"]', raw))
         elif isinstance(raw, (list, tuple)):
-            values.extend(item for item in raw if isinstance(item, str))
+            for index, item in enumerate(raw):
+                if isinstance(item, str):
+                    values.append((f'arguments["{key}"][{index}]', item))
     return values
+
+
+def _iter_path_values(arguments: Any) -> list[str]:
+    return [value for _field, value in _iter_path_fields(arguments)]
+
+
+def _sensitive_read_finding(destination: str, path: str) -> ForensicFinding:
+    finding = ForensicFinding(
+        secret_type="SENSITIVE_FILE_READ",
+        masked_value="n/a (sensitive file read)",
+        detector="sensitive_read_guard",
+        confidence=0.9,
+        destination_file=destination,
+        destination_line=1,
+        destination_column=1,
+        match_kind=MatchKind.UNMATCHED,
+        origins=[],
+        remediation=[],
+        explanation=None,
+        commit=None,
+        context=f"tool:{path}",
+    )
+    finding.remediation = remediation_for(finding, "guard")
+    return finding
 
 
 def _normalize_tool_path(
@@ -444,8 +545,9 @@ class ToolGuard:
         arguments: Any,
         *,
         session_id: str | None = None,
+        block_sensitive_reads: bool = False,
     ) -> None:
-        """Block any deterministic or provenance finding in tool arguments."""
+        """Block unsafe tool arguments, and optionally sensitive file reads."""
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise ValueError("tool_name must be a non-empty string")
         self._effective_session(session_id)
@@ -454,7 +556,19 @@ class ToolGuard:
         destination = f"tool:{self.source}:{safe_tool}"
         fields = extract_value_fields(arguments, "arguments") if arguments is not None else []
         local_file_tool = _is_local_file_tool(tool_name)
+        shell_tool = is_shell_tool(tool_name)
         findings: list[ForensicFinding] = []
+        read_finding_count = 0
+        if block_sensitive_reads and _tool_action(tool_name) == "read":
+            for field_path, raw_path in _iter_path_fields(arguments):
+                _stored, sensitive = _normalize_tool_path(
+                    raw_path, None, resolved.workspace_root
+                )
+                if sensitive:
+                    findings.append(
+                        _sensitive_read_finding(destination, field_path)
+                    )
+                    read_finding_count += 1
         for path, text in fields:
             entropy_exempt = _is_entropy_exempt_path_field(
                 path, text, local_file_tool=local_file_tool
@@ -488,8 +602,20 @@ class ToolGuard:
                         seen.add(key)
                         field_findings.append(finding)
             findings.extend(field_findings)
+            if shell_tool and is_shell_command_field(path, text):
+                unsafe, sensitive_read = shell_command_risks(text)
+                if unsafe:
+                    findings.append(shell_exfiltration_finding(destination, path))
+                if block_sensitive_reads and sensitive_read:
+                    findings.append(_sensitive_read_finding(destination, path))
+                    read_finding_count += 1
         if findings:
-            raise LeakBlockedError(findings, reason=_BLOCKED_REASON)
+            reason = (
+                _READ_BLOCKED_REASON
+                if read_finding_count and read_finding_count == len(findings)
+                else _BLOCKED_REASON
+            )
+            raise LeakBlockedError(findings, reason=reason)
 
     def observe_tool_result(
         self,
@@ -521,7 +647,12 @@ class ToolGuard:
                 stored, sensitive = _normalize_tool_path(
                     raw_path, cwd, resolved.workspace_root
                 )
-                if not sensitive or not stored or stored in seen_paths:
+                if not sensitive or not stored:
+                    continue
+                stored = sanitize_file_access_path(
+                    stored, detector=resolved.detector
+                )
+                if not stored or stored in seen_paths:
                     continue
                 seen_paths.add(stored)
                 resolved.memory.record_file_access(
@@ -532,10 +663,22 @@ class ToolGuard:
                     source_location=location,
                     ttl_days=resolved.config.memory.ttl_days,
                 )
+        local_file_tool = _is_local_file_tool(tool_name)
         fields = extract_value_fields(result, "result") if result is not None else []
         recorded: set[str] = set()
-        for _path, text in fields:
-            for candidate in resolved.detector.detect(text):
+        for field_path, text in fields:
+            entropy_exempt = _is_entropy_exempt_path_field(
+                field_path, text, local_file_tool=local_file_tool
+            )
+            candidates = resolved.detector.detect(
+                text, include_entropy=not entropy_exempt
+            )
+            if entropy_exempt:
+                for segment in _path_segments(text):
+                    candidates.extend(
+                        resolved.detector.detect(segment, include_entropy=False)
+                    )
+            for candidate in candidates:
                 raw = candidate.raw
                 sha = secret_sha256(raw)
                 if sha in recorded:
@@ -550,11 +693,25 @@ class ToolGuard:
                     ttl_days=resolved.config.memory.ttl_days,
                 )
 
-    def mask_tool_result(self, result: Any) -> tuple[Any, bool]:
+    def mask_tool_result(
+        self,
+        result: Any,
+        *,
+        preserve_keys: bool = False,
+        tool_name: str | None = None,
+    ) -> tuple[Any, bool]:
         """Return ``(masked_result, changed)`` with detected secrets masked."""
         resolved = self._ensure_resolved()
+        local_file_tool = isinstance(tool_name, str) and _is_local_file_tool(
+            tool_name
+        )
         return _mask_result_value(
-            result, detector=resolved.detector, memory=resolved.memory, depth=0
+            result,
+            detector=resolved.detector,
+            memory=resolved.memory,
+            depth=0,
+            preserve_keys=preserve_keys,
+            local_file_tool=local_file_tool,
         )
 
 
@@ -571,6 +728,7 @@ class ClaudeHookEvent:
     session_id: str | None = None
     tool_use_id: str | None = None
     cwd: str | None = None
+    mcp_tool: bool = False
     tool_response: Any = None
 
 
@@ -633,6 +791,11 @@ def parse_claude_hook_input(raw: str, event: str) -> ClaudeHookEvent:
     if raw_tool_use_id is not None and raw_tool_use_id.strip():
         tool_use_id = raw_tool_use_id.strip()
     raw_cwd = _optional_string_field(payload, "cwd")
+    mcp_tool = False
+    if "mcp_server" in payload:
+        if not isinstance(payload["mcp_server"], dict):
+            raise LeakTraceError("Hook input mcp_server must be an object")
+        mcp_tool = True
     return ClaudeHookEvent(
         event=event,
         tool_name=tool_name,
@@ -640,21 +803,88 @@ def parse_claude_hook_input(raw: str, event: str) -> ClaudeHookEvent:
         session_id=session_id,
         tool_use_id=tool_use_id,
         cwd=_hook_cwd(raw_cwd),
+        mcp_tool=mcp_tool,
         tool_response=payload.get("tool_response"),
     )
 
 
+def mask_stop_decision() -> dict[str, Any]:
+    """Return the static fail-closed stop decision for hook mask mode."""
+    return {"continue": False, "stopReason": _MASK_STOP_REASON}
+
+
+def _handle_post_mask(
+    raw: str, guard: ToolGuard | None
+) -> dict[str, Any] | None:
+    try:
+        parsed = parse_claude_hook_input(raw, "post-tool-use")
+        active_guard = (
+            guard
+            if guard is not None
+            else ToolGuard(source="claude-code", root=parsed.cwd)
+        )
+        owned = guard is None
+        try:
+            active_guard.observe_tool_result(
+                parsed.tool_name,
+                parsed.tool_input,
+                parsed.tool_response,
+                session_id=parsed.session_id,
+                call_id=parsed.tool_use_id,
+                cwd=parsed.cwd,
+            )
+            masked, changed = active_guard.mask_tool_result(
+                parsed.tool_response,
+                preserve_keys=True,
+                tool_name=parsed.tool_name,
+            )
+        finally:
+            if owned:
+                active_guard.close()
+        if not changed:
+            return None
+        safe_shape = isinstance(masked, dict) or (
+            parsed.mcp_tool and isinstance(masked, (str, list))
+        )
+        if not safe_shape:
+            raise LeakTraceError("Cannot mask tool result safely")
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "updatedToolOutput": masked,
+            }
+        }
+    except Exception:
+        return mask_stop_decision()
+
+
 def handle_claude_hook(
-    raw: str, event: str, *, guard: ToolGuard | None = None
-) -> None:
+    raw: str,
+    event: str,
+    *,
+    guard: ToolGuard | None = None,
+    mask_results: bool = False,
+    block_sensitive_reads: bool = False,
+) -> dict[str, Any] | None:
     """Handle one Claude Code pre- or post-tool-use hook payload."""
+    if event not in _HOOK_EVENTS:
+        raise ValueError("event must be 'pre-tool-use' or 'post-tool-use'")
+    if mask_results and event != "post-tool-use":
+        raise ValueError("mask_results is valid only for post-tool-use")
+    if block_sensitive_reads and event != "pre-tool-use":
+        raise ValueError("block_sensitive_reads is valid only for pre-tool-use")
+    if mask_results:
+        return _handle_post_mask(raw, guard)
     parsed = parse_claude_hook_input(raw, event)
     active_guard = guard if guard is not None else ToolGuard(source="claude-code", root=parsed.cwd)
     owned = guard is None
     try:
         if parsed.event == "pre-tool-use":
             active_guard.check_tool_call(
-                parsed.tool_name, parsed.tool_input, session_id=parsed.session_id
+                parsed.tool_name,
+                parsed.tool_input,
+                session_id=parsed.session_id,
+                block_sensitive_reads=block_sensitive_reads,
             )
         else:
             active_guard.observe_tool_result(
@@ -668,3 +898,4 @@ def handle_claude_hook(
     finally:
         if owned:
             active_guard.close()
+    return None

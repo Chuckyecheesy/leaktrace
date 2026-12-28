@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -37,6 +38,7 @@ __all__ = [
     "offset_to_position",
     "probe_semantic",
     "remediation_for",
+    "sanitize_file_access_path",
     "select_partial_matches",
     "semantic_findings_for_text",
     "semantic_to_finding",
@@ -176,6 +178,43 @@ def normalize_workspace_path(
     if raw.is_absolute():
         return raw.as_posix()
     return Path(os.path.normpath(str(raw))).as_posix()
+
+
+def sanitize_file_access_path(file_path: str, *, detector: Detector) -> str:
+    """Mask detected secrets in an access-event path before storage.
+
+    Local path metadata is exempt from entropy findings, matching the live
+    guard's path-token hardening. Known signatures, generic assignments,
+    decoders, and URL inspection still mask spans.
+    """
+    if not file_path:
+        return file_path
+    spans: list[tuple[int, int, str]] = []
+    for candidate in detector.detect(file_path, include_entropy=False):
+        spans.append((candidate.start, candidate.end, candidate.masked_preview))
+    for match in re.finditer(r"[^/\\]+", file_path):
+        segment = match.group(0)
+        for candidate in detector.detect(segment, include_entropy=False):
+            start = match.start() + candidate.start
+            end = match.start() + candidate.end
+            spans.append((start, end, candidate.masked_preview))
+    if not spans:
+        return file_path
+    spans.sort(key=lambda item: (item[0], item[1]))
+    parts: list[str] = []
+    last = 0
+    changed = False
+    for start, end, mask in spans:
+        if start < last or start < 0 or end > len(file_path) or end <= start:
+            continue
+        parts.append(file_path[last:start])
+        parts.append(mask)
+        last = end
+        changed = True
+    if not changed:
+        return file_path
+    parts.append(file_path[last:])
+    return "".join(parts)
 
 
 def env_origin_file_path(source_location: str) -> str:

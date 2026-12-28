@@ -7,6 +7,7 @@ live in lower modules; the CLI only renders their results.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -58,7 +59,11 @@ from .models import (
     label_for_secret_type,
 )
 from .semantic import SemanticGuard
-from .tool_guard import MAX_HOOK_INPUT_CHARS, handle_claude_hook
+from .tool_guard import (
+    MAX_HOOK_INPUT_CHARS,
+    handle_claude_hook,
+    mask_stop_decision,
+)
 
 __all__ = ["HOOK_MARKER", "app"]
 
@@ -724,18 +729,54 @@ _HOOK_AGENTS = {"claude"}
 _HOOK_EVENTS = {"pre-tool-use", "post-tool-use"}
 
 
-def _run_agent_hook(event: str) -> int:
-    try:
-        raw = sys.stdin.read(MAX_HOOK_INPUT_CHARS + 1)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise LeakTraceError(
-            f"Cannot read hook input: {type(exc).__name__}"
-        ) from exc
-    if len(raw) > MAX_HOOK_INPUT_CHARS:
-        raise LeakTraceError(
-            f"Hook input exceeds {MAX_HOOK_INPUT_CHARS} characters"
+def _run_agent_hook(
+    event: str,
+    *,
+    mask_results: bool = False,
+    block_sensitive_reads: bool = False,
+) -> int:
+    if mask_results:
+        try:
+            raw: str | None = sys.stdin.read(MAX_HOOK_INPUT_CHARS + 1)
+        except Exception:
+            raw = None
+        if raw is None or len(raw) > MAX_HOOK_INPUT_CHARS:
+            decision = mask_stop_decision()
+        else:
+            decision = handle_claude_hook(
+                raw,
+                event,
+                mask_results=True,
+                block_sensitive_reads=False,
+            )
+    else:
+        try:
+            raw = sys.stdin.read(MAX_HOOK_INPUT_CHARS + 1)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise LeakTraceError(
+                f"Cannot read hook input: {type(exc).__name__}"
+            ) from exc
+        if len(raw) > MAX_HOOK_INPUT_CHARS:
+            raise LeakTraceError(
+                f"Hook input exceeds {MAX_HOOK_INPUT_CHARS} characters"
+            )
+        decision = handle_claude_hook(
+            raw,
+            event,
+            mask_results=False,
+            block_sensitive_reads=block_sensitive_reads,
         )
-    handle_claude_hook(raw, event)
+    if decision is not None:
+        try:
+            sys.stdout.write(
+                json.dumps(decision, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
+            )
+            sys.stdout.flush()
+        except (OSError, UnicodeEncodeError) as exc:
+            raise LeakTraceError(
+                f"Cannot write hook output: {type(exc).__name__}"
+            ) from exc
     return 0
 
 
@@ -743,14 +784,37 @@ def _run_agent_hook(event: str) -> int:
 def agent_hook_command(
     agent: str = typer.Argument(..., metavar="AGENT"),
     event: str = typer.Argument(..., metavar="EVENT"),
+    mask_results: bool = typer.Option(
+        False,
+        "--mask-results",
+        help="Mask detected secrets in a post-tool-use result before Claude sees it.",
+    ),
+    block_sensitive_reads: bool = typer.Option(
+        False,
+        "--block-sensitive-reads",
+        help="Block pre-tool-use reads of sensitive local files.",
+    ),
 ) -> None:
     """Handle one Claude Code tool hook payload from stdin."""
     if agent not in _HOOK_AGENTS:
         _usage_error("agent-hook supports only the 'claude' agent.")
     if event not in _HOOK_EVENTS:
         _usage_error("event must be 'pre-tool-use' or 'post-tool-use'.")
+    if mask_results and event != "post-tool-use":
+        _usage_error("--mask-results can be used only with post-tool-use.")
+    if block_sensitive_reads and event != "pre-tool-use":
+        _usage_error(
+            "--block-sensitive-reads can be used only with pre-tool-use."
+        )
     failure_exit = 2 if event == "pre-tool-use" else 1
-    _execute(lambda: _run_agent_hook(event), failure_exit=failure_exit)
+    _execute(
+        lambda: _run_agent_hook(
+            event,
+            mask_results=mask_results,
+            block_sensitive_reads=block_sensitive_reads,
+        ),
+        failure_exit=failure_exit,
+    )
 
 
 @app.command(
@@ -764,6 +828,11 @@ def mcp_guard_command(
         "--mask-results",
         help="Mask detected secrets in MCP tool results before forwarding.",
     ),
+    block_sensitive_reads: bool = typer.Option(
+        False,
+        "--block-sensitive-reads",
+        help="Block MCP read-like calls to sensitive local files.",
+    ),
 ) -> None:
     """Run an MCP stdio server behind the live tool guard."""
     argv = list(ctx.args)
@@ -773,4 +842,10 @@ def mcp_guard_command(
         argv = argv[1:]
     if not argv:
         _usage_error("mcp-guard requires a server command after --.")
-    _execute(lambda: run_mcp_proxy(argv, mask_results=mask_results))
+    _execute(
+        lambda: run_mcp_proxy(
+            argv,
+            mask_results=mask_results,
+            block_sensitive_reads=block_sensitive_reads,
+        )
+    )

@@ -52,6 +52,8 @@ SECRET_TYPE_LABELS: dict[str, str] = {
     "LEAKED_SYSTEM_PROMPT": "Semantic: leaked system prompt",
     "CONFIDENTIAL_BUSINESS_LOGIC": "Semantic: confidential business logic",
     "PROMPT_INJECTION": "Semantic: indirect prompt injection",
+    "SHELL_EXFILTRATION": "Shell side-effect exfiltration",
+    "SENSITIVE_FILE_READ": "Sensitive file read",
 }
 
 SOURCE_TYPE_LABELS: dict[str, str] = {

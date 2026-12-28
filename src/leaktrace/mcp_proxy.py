@@ -75,12 +75,14 @@ class _Proxy:
         client_out: BinaryIO,
         *,
         mask_results: bool = False,
+        block_sensitive_reads: bool = False,
     ) -> None:
         self.guard = guard
         self.proc = proc
         self.client_in = client_in
         self.client_out = client_out
         self.mask_results = bool(mask_results)
+        self.block_sensitive_reads = bool(block_sensitive_reads)
         self._pending: dict[str, tuple[str, Any]] = {}
         self._pending_lock = threading.Lock()
         self._out_lock = threading.Lock()
@@ -157,7 +159,12 @@ class _Proxy:
         has_id = "id" in message
         request_id = message.get("id")
         try:
-            self.guard.check_tool_call(tool_name, arguments, session_id=None)
+            self.guard.check_tool_call(
+                tool_name,
+                arguments,
+                session_id=None,
+                block_sensitive_reads=self.block_sensitive_reads,
+            )
         except LeakBlockedError as exc:
             if has_id:
                 self._send_error(request_id, _BLOCKED_CODE, str(exc))
@@ -240,19 +247,21 @@ class _Proxy:
                 return None
             return raw_line
         payload_key = "result" if has_result else "error"
+        mask_tool_name: str | None = None
         try:
-            if pending is not None and has_result:
-                tool_name, arguments = pending
-                self.guard.observe_tool_result(
-                    tool_name,
-                    arguments,
-                    message["result"],
-                    call_id=_call_id_from_request_id(request_id),
-                    cwd=None,
-                )
+            if pending is not None:
+                mask_tool_name, arguments = pending
+                if has_result:
+                    self.guard.observe_tool_result(
+                        mask_tool_name,
+                        arguments,
+                        message["result"],
+                        call_id=_call_id_from_request_id(request_id),
+                        cwd=None,
+                    )
             if self.mask_results:
                 masked_payload, changed = self.guard.mask_tool_result(
-                    message[payload_key]
+                    message[payload_key], tool_name=mask_tool_name
                 )
             else:
                 masked_payload, changed = message[payload_key], False
@@ -345,6 +354,7 @@ def run_mcp_proxy(
     *,
     root: str | Path | None = None,
     mask_results: bool = False,
+    block_sensitive_reads: bool = False,
 ) -> int:
     """Run ``argv`` behind the live tool guard and return its exit code."""
     command = [str(part) for part in argv]
@@ -370,6 +380,7 @@ def run_mcp_proxy(
             sys.stdin.buffer,
             sys.stdout.buffer,
             mask_results=mask_results,
+            block_sensitive_reads=block_sensitive_reads,
         )
         client_thread = threading.Thread(
             target=proxy.pump_client,

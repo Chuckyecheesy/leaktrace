@@ -16,6 +16,7 @@ from typing import Any
 
 from ..config import load_config, resolve_claude_dir, resolve_workspace_root
 from ..detector import Detector
+from ..forensics import sanitize_file_access_path
 from ..memory_store import ProvenanceMemory, secret_sha256
 from ..models import IndexStats, SourceType
 
@@ -501,12 +502,15 @@ class ClaudeCodeIndexer:
         for file_path, tool_name, event_kind in self._access_events_for_record(
             record, fallback_cwd=document_cwd
         ):
-            key = (file_path, tool_name, event_kind)
+            safe_path = sanitize_file_access_path(
+                file_path, detector=self.detector
+            )
+            key = (safe_path, tool_name, event_kind)
             if key in seen:
                 continue
             seen.add(key)
             self.store.record_file_access(
-                file_path,
+                safe_path,
                 tool_name,
                 event_kind,
                 session_id=session_key,

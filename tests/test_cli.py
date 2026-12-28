@@ -97,10 +97,13 @@ def test_help_lists_exactly_five_commands(tmp_path, monkeypatch):
     agent_help = _invoke(["agent-hook", "--help"])
     assert agent_help.exit_code == 0
     assert "AGENT" in agent_help.stdout and "EVENT" in agent_help.stdout
+    assert "--mask-results" in agent_help.stdout
+    assert "--block-sensitive-reads" in agent_help.stdout
     mcp_help = _invoke(["mcp-guard", "--help"])
     assert mcp_help.exit_code == 0
     assert "MCP" in mcp_help.stdout
     assert "--mask-results" in mcp_help.stdout
+    assert "--block-sensitive-reads" in mcp_help.stdout
 
 
 def test_usage_errors_exit_two(tmp_path, monkeypatch):
