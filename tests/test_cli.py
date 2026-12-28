@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from leaktrace.cli import HOOK_MARKER, app
 from leaktrace.config import DEFAULT_CONFIG_TEXT
+from leaktrace.memory_store import ProvenanceMemory
 from leaktrace.models import mask_secret
 
 OPENAI_KEY = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
@@ -88,12 +89,12 @@ def _git_hook_env(tmp_path: Path) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def test_help_lists_exactly_five_commands(tmp_path, monkeypatch):
+def test_help_lists_exactly_six_commands(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = _invoke(["--help"])
     assert result.exit_code == 0
     out = _plain(result.stdout)
-    for command in ("init", "install-hooks", "scan", "agent-hook", "mcp-guard"):
+    for command in ("init", "install-hooks", "scan", "agent-hook", "mcp-guard", "audit"):
         assert command in out
     scan_help = _invoke(["scan", "--help"])
     assert scan_help.exit_code == 0
@@ -106,12 +107,17 @@ def test_help_lists_exactly_five_commands(tmp_path, monkeypatch):
     assert "AGENT" in agent_out and "EVENT" in agent_out
     assert "--mask-results" in agent_out
     assert "--block-sensitive-reads" in agent_out
+    assert "--monitor" in agent_out
     mcp_help = _invoke(["mcp-guard", "--help"])
     assert mcp_help.exit_code == 0
     mcp_out = _plain(mcp_help.stdout)
     assert "MCP" in mcp_out
     assert "--mask-results" in mcp_out
     assert "--block-sensitive-reads" in mcp_out
+    assert "--monitor" in mcp_out
+    audit_help = _invoke(["audit", "--help"])
+    assert audit_help.exit_code == 0
+    assert "monitor" in _plain(audit_help.stdout).lower()
 
 
 def test_usage_errors_exit_two(tmp_path, monkeypatch):
@@ -132,7 +138,9 @@ def test_usage_errors_exit_two(tmp_path, monkeypatch):
         ["agent-hook", "claude"],
         ["agent-hook", "other", "pre-tool-use"],
         ["agent-hook", "claude", "bogus"],
+        ["agent-hook", "claude", "post-tool-use", "--monitor"],
         ["mcp-guard"],
+        ["audit", "--unknown"],
     ]
     for args in cases:
         result = _invoke(args)
@@ -992,3 +1000,47 @@ def test_scan_tool_call_file_access_evidence_rendered(tmp_path, monkeypatch):
     assert "path=.env" in out
     assert "claude_session_sess-access:turn_1" in out
     assert OPENAI_KEY not in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# audit command
+# ---------------------------------------------------------------------------
+
+
+def test_audit_command_prints_safe_ordered_counts_or_clean_message(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "audit.db"
+    env = {"LEAKTRACE_DB_PATH": str(db)}
+    empty = _invoke(["audit"], env=env)
+    assert empty.exit_code == 0
+    assert "leaktrace: no monitor counts recorded" in _plain(empty.stdout)
+
+    memory = ProvenanceMemory(db)
+    try:
+        memory.record_monitor_finding(
+            "Bash", "SHELL_EXFILTRATION", "b" * 64, amount=2
+        )
+        memory.record_monitor_finding("Read", "OPENAI_API_KEY", "a" * 64)
+        memory.checkpoint()
+    finally:
+        memory.close()
+
+    result = _invoke(["audit"], env=env)
+    assert result.exit_code == 0
+    out = _plain(result.stdout)
+    bash_line = f"tool=Bash category=SHELL_EXFILTRATION count=2 hash={'b' * 64}"
+    read_line = f"tool=Read category=OPENAI_API_KEY count=1 hash={'a' * 64}"
+    assert "leaktrace monitor counts" in out
+    assert bash_line in out
+    assert read_line in out
+    assert out.index(bash_line) < out.index(read_line)
+    assert OPENAI_KEY not in result.stdout
+    assert ".env" not in out
+
+    narrow = _invoke(["audit"], env={**env, "COLUMNS": "30"})
+    assert narrow.exit_code == 0
+    narrow_out = _plain(narrow.stdout)
+    assert bash_line in narrow_out
+    assert read_line in narrow_out

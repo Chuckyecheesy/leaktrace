@@ -76,6 +76,7 @@ class _Proxy:
         *,
         mask_results: bool = False,
         block_sensitive_reads: bool = False,
+        monitor: bool = False,
     ) -> None:
         self.guard = guard
         self.proc = proc
@@ -83,6 +84,7 @@ class _Proxy:
         self.client_out = client_out
         self.mask_results = bool(mask_results)
         self.block_sensitive_reads = bool(block_sensitive_reads)
+        self.monitor = bool(monitor)
         self._pending: dict[str, tuple[str, Any]] = {}
         self._pending_lock = threading.Lock()
         self._out_lock = threading.Lock()
@@ -164,6 +166,7 @@ class _Proxy:
                 arguments,
                 session_id=None,
                 block_sensitive_reads=self.block_sensitive_reads,
+                monitor=self.monitor,
             )
         except LeakBlockedError as exc:
             if has_id:
@@ -355,6 +358,7 @@ def run_mcp_proxy(
     root: str | Path | None = None,
     mask_results: bool = False,
     block_sensitive_reads: bool = False,
+    monitor: bool = False,
 ) -> int:
     """Run ``argv`` behind the live tool guard and return its exit code."""
     command = [str(part) for part in argv]
@@ -381,6 +385,7 @@ def run_mcp_proxy(
             sys.stdout.buffer,
             mask_results=mask_results,
             block_sensitive_reads=block_sensitive_reads,
+            monitor=monitor,
         )
         client_thread = threading.Thread(
             target=proxy.pump_client,

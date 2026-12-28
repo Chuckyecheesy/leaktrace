@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -34,6 +36,7 @@ __all__ = [
     "build_findings",
     "env_origin_file_path",
     "finding_sort_key",
+    "monitor_finding_hash",
     "normalize_workspace_path",
     "offset_to_position",
     "probe_semantic",
@@ -108,6 +111,23 @@ def remediation_for(
         f"# Remove the secret from {dest} and rotate it.",
         f"leaktrace scan --log {quoted_log}",
     ]
+
+
+def monitor_finding_hash(finding: ForensicFinding) -> str:
+    """Return the safe domain-separated hash used for monitor counts."""
+    payload = json.dumps(
+        [
+            _plain(finding.secret_type),
+            finding.masked_value,
+            finding.detector,
+            _plain(finding.match_kind),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(
+        ("lt-monitor-v1:" + payload).encode("utf-8")
+    ).hexdigest()
 
 
 def finding_sort_key(finding: ForensicFinding) -> tuple[Any, ...]:

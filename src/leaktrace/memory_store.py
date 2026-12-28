@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from typing import Iterable, Sequence
 from .models import (
     FileAccessEvidence,
     FileAccessRecord,
+    MonitorCount,
     OriginTrace,
     ProvenanceEntry,
     mask_secret,
@@ -37,6 +39,8 @@ __all__ = [
 
 _IS_POSIX = os.name == "posix"
 _VALID_EVENT_KINDS = ("read", "write")
+_SAFE_MONITOR_LABEL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MONITOR_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS fingerprints (
@@ -79,6 +83,14 @@ CREATE INDEX IF NOT EXISTS idx_access_session ON file_access_events(session_id);
 CREATE INDEX IF NOT EXISTS idx_access_path ON file_access_events(file_path);
 CREATE INDEX IF NOT EXISTS idx_access_expires ON file_access_events(expires_at);
 
+CREATE TABLE IF NOT EXISTS monitor_counts (
+    tool_name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    finding_hash TEXT NOT NULL,
+    "count" INTEGER NOT NULL CHECK ("count" > 0),
+    PRIMARY KEY (tool_name, category, finding_hash)
+);
+
 CREATE TABLE IF NOT EXISTS metadata (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -105,6 +117,26 @@ def _json_safe(value: object) -> object:
     if hasattr(value, "value"):
         return getattr(value, "value")
     return value
+
+
+def _validate_monitor_label(value: str, name: str) -> str:
+    if not isinstance(value, str) or not _SAFE_MONITOR_LABEL_RE.fullmatch(value):
+        raise ValueError(f"{name} must be a safe label")
+    return value
+
+
+def _validate_monitor_hash(finding_hash: str) -> str:
+    if not isinstance(finding_hash, str) or not _MONITOR_HASH_RE.fullmatch(
+        finding_hash
+    ):
+        raise ValueError("finding_hash must be 64 lowercase hex characters")
+    return finding_hash
+
+
+def _validate_monitor_amount(amount: int) -> int:
+    if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+        raise ValueError("amount must be a positive integer")
+    return amount
 
 
 def secret_sha256(value: str) -> str:
@@ -469,6 +501,144 @@ class ProvenanceMemory:
             except Exception:
                 conn.rollback()
                 raise
+            finally:
+                if not self._is_memory:
+                    conn.close()
+
+    def record_monitor_finding(
+        self,
+        tool_name: str,
+        category: str,
+        finding_hash: str,
+        amount: int = 1,
+    ) -> MonitorCount:
+        """Increment one monitor count using only safe labels and a hex hash."""
+        _validate_monitor_label(tool_name, "tool_name")
+        _validate_monitor_label(category, "category")
+        _validate_monitor_hash(finding_hash)
+        _validate_monitor_amount(amount)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO monitor_counts (tool_name, category, finding_hash, "count")
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(tool_name, category, finding_hash)
+                    DO UPDATE SET "count" = monitor_counts."count" + excluded."count"
+                    """,
+                    (tool_name, category, finding_hash, amount),
+                )
+                row = conn.execute(
+                    """
+                    SELECT tool_name, category, finding_hash, "count"
+                    FROM monitor_counts
+                    WHERE tool_name = ? AND category = ? AND finding_hash = ?
+                    """,
+                    (tool_name, category, finding_hash),
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("Failed to persist monitor count")
+                result = MonitorCount(
+                    tool_name=row["tool_name"],
+                    category=row["category"],
+                    finding_hash=row["finding_hash"],
+                    count=int(row["count"]),
+                )
+                conn.commit()
+                self._secure_files()
+                return result
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if not self._is_memory:
+                    conn.close()
+
+    def record_monitor_findings(
+        self,
+        tool_name: str,
+        pairs: Iterable[tuple[str, str]],
+    ) -> list[MonitorCount]:
+        """Increment several monitor rows for one call in one transaction."""
+        _validate_monitor_label(tool_name, "tool_name")
+        normalized: list[tuple[str, str]] = []
+        for pair in pairs:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("monitor entries must be (category, finding_hash) pairs")
+            category, finding_hash = pair
+            normalized.append(
+                (
+                    _validate_monitor_label(category, "category"),
+                    _validate_monitor_hash(finding_hash),
+                )
+            )
+        if not normalized:
+            return []
+        wanted = set(normalized)
+        with self._lock:
+            conn = self._connect()
+            try:
+                for category, finding_hash in normalized:
+                    conn.execute(
+                        """
+                        INSERT INTO monitor_counts (tool_name, category, finding_hash, "count")
+                        VALUES (?, ?, ?, 1)
+                        ON CONFLICT(tool_name, category, finding_hash)
+                        DO UPDATE SET "count" = monitor_counts."count" + 1
+                        """,
+                        (tool_name, category, finding_hash),
+                    )
+                rows = conn.execute(
+                    """
+                    SELECT tool_name, category, finding_hash, "count"
+                    FROM monitor_counts
+                    WHERE tool_name = ?
+                    """,
+                    (tool_name,),
+                ).fetchall()
+                results = [
+                    MonitorCount(
+                        tool_name=row["tool_name"],
+                        category=row["category"],
+                        finding_hash=row["finding_hash"],
+                        count=int(row["count"]),
+                    )
+                    for row in rows
+                    if (row["category"], row["finding_hash"]) in wanted
+                ]
+                results.sort(key=lambda item: (item.category, item.finding_hash))
+                conn.commit()
+                self._secure_files()
+                return results
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                if not self._is_memory:
+                    conn.close()
+
+    def list_monitor_counts(self) -> list[MonitorCount]:
+        """Return monitor counts ordered by tool, category, and finding hash."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT tool_name, category, finding_hash, "count"
+                    FROM monitor_counts
+                    ORDER BY tool_name, category, finding_hash
+                    """
+                ).fetchall()
+                return [
+                    MonitorCount(
+                        tool_name=row["tool_name"],
+                        category=row["category"],
+                        finding_hash=row["finding_hash"],
+                        count=int(row["count"]),
+                    )
+                    for row in rows
+                ]
             finally:
                 if not self._is_memory:
                     conn.close()

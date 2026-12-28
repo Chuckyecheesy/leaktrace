@@ -204,6 +204,17 @@ class IndexStats(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class MonitorCount(BaseModel):
+    """One local monitor-mode count row: safe tool, category, hash, and count."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str
+    category: str
+    finding_hash: str
+    count: int = Field(gt=0)
+
+
 class SemanticStatus(BaseModel):
     requested: bool = False
     used: bool = False

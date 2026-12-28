@@ -1,4 +1,4 @@
-"""Typer CLI: ``init``, ``install-hooks``, ``scan``, ``agent-hook``, ``mcp-guard``.
+"""Typer CLI: ``init``, ``install-hooks``, ``scan``, ``agent-hook``, ``mcp-guard``, ``audit``.
 
 This module owns argument validation, the scan pipeline, Rich rendering,
 hook installation, and exit codes. Detection, lineage, and remediation policy
@@ -734,6 +734,7 @@ def _run_agent_hook(
     *,
     mask_results: bool = False,
     block_sensitive_reads: bool = False,
+    monitor: bool = False,
 ) -> int:
     if mask_results:
         try:
@@ -765,6 +766,7 @@ def _run_agent_hook(
             event,
             mask_results=False,
             block_sensitive_reads=block_sensitive_reads,
+            monitor=monitor,
         )
     if decision is not None:
         try:
@@ -794,6 +796,11 @@ def agent_hook_command(
         "--block-sensitive-reads",
         help="Block pre-tool-use reads of sensitive local files.",
     ),
+    monitor: bool = typer.Option(
+        False,
+        "--monitor",
+        help="Record pre-tool-use would-be blocks without blocking the tool.",
+    ),
 ) -> None:
     """Handle one Claude Code tool hook payload from stdin."""
     if agent not in _HOOK_AGENTS:
@@ -806,12 +813,15 @@ def agent_hook_command(
         _usage_error(
             "--block-sensitive-reads can be used only with pre-tool-use."
         )
+    if monitor and event != "pre-tool-use":
+        _usage_error("--monitor can be used only with pre-tool-use.")
     failure_exit = 2 if event == "pre-tool-use" else 1
     _execute(
         lambda: _run_agent_hook(
             event,
             mask_results=mask_results,
             block_sensitive_reads=block_sensitive_reads,
+            monitor=monitor,
         ),
         failure_exit=failure_exit,
     )
@@ -833,6 +843,11 @@ def mcp_guard_command(
         "--block-sensitive-reads",
         help="Block MCP read-like calls to sensitive local files.",
     ),
+    monitor: bool = typer.Option(
+        False,
+        "--monitor",
+        help="Record MCP would-be blocks without blocking the call.",
+    ),
 ) -> None:
     """Run an MCP stdio server behind the live tool guard."""
     argv = list(ctx.args)
@@ -847,5 +862,63 @@ def mcp_guard_command(
             argv,
             mask_results=mask_results,
             block_sensitive_reads=block_sensitive_reads,
+            monitor=monitor,
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# audit
+# ---------------------------------------------------------------------------
+
+
+def _run_audit() -> int:
+    cwd = Path.cwd()
+    loaded = load_config(cwd)
+    config = loaded.config
+    repo_root = find_repo_root(loaded.cwd)
+    db_path = resolve_db_path(
+        config,
+        cwd=loaded.cwd,
+        config_dir=loaded.config_dir,
+        repo_root=repo_root,
+    )
+    try:
+        memory = ProvenanceMemory(
+            db_path,
+            ttl_days=config.memory.ttl_days,
+            ngram_size=config.memory.ngram_size,
+            min_partial_ngram_hits=config.memory.min_partial_ngram_hits,
+        )
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise LeakTraceError(
+            f"Cannot open provenance database: {type(exc).__name__}"
+        ) from exc
+    try:
+        rows = memory.list_monitor_counts()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise LeakTraceError(
+            f"Cannot read monitor counts: {type(exc).__name__}"
+        ) from exc
+    finally:
+        memory.close()
+    console = _stdout_console()
+    if not rows:
+        console.print(Text("leaktrace: no monitor counts recorded"))
+        return 0
+    console.print(Text("leaktrace monitor counts"), soft_wrap=True)
+    for row in rows:
+        console.print(
+            Text(
+                f"tool={row.tool_name} category={row.category} "
+                f"count={row.count} hash={row.finding_hash}"
+            ),
+            soft_wrap=True,
+        )
+    return 0
+
+
+@app.command("audit")
+def audit_command() -> None:
+    """Show local monitor-mode counts by tool, category, and finding hash."""
+    _execute(_run_audit)

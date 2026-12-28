@@ -36,10 +36,13 @@ leaktrace scan --ci --range origin/main..HEAD
 leaktrace scan --log ./logs    # scan one log file or a directory recursively
 leaktrace agent-hook claude pre-tool-use   # Claude Code hook handler (JSON on stdin)
 leaktrace agent-hook claude pre-tool-use --block-sensitive-reads   # opt-in sensitive-read gate
+leaktrace agent-hook claude pre-tool-use --monitor   # record would-be blocks, allow the tool
 leaktrace agent-hook claude post-tool-use --mask-results   # opt-in masked hook results
 leaktrace mcp-guard -- <mcp-server-command> [args...]   # guarded MCP stdio proxy
 leaktrace mcp-guard --mask-results -- <mcp-server-command> [args...]   # opt-in masked results
 leaktrace mcp-guard --block-sensitive-reads -- <mcp-server-command> [args...]   # opt-in read gate
+leaktrace mcp-guard --monitor -- <mcp-server-command> [args...]   # record would-be blocks, forward calls
+leaktrace audit                  # show local monitor counts by tool, category, and hash
 ```
 
 Exit codes:
@@ -73,6 +76,18 @@ An existing hook without the `# leaktrace-managed: v0.1` marker is never
 overwritten; installation refuses and changes neither file. The hooks are
 fail-closed when `leaktrace` is not on `PATH`; a warning is printed when
 `leaktrace` cannot be found during installation.
+
+### `leaktrace audit`
+
+Takes no arguments and does not run indexers, scans, or Ollama. It resolves the
+provenance database from configuration and environment. With counts, it prints
+the header `leaktrace monitor counts` and one complete row per count:
+`tool=<tool> category=<category> count=<count> hash=<hash>`. Rows are sorted by
+tool, category, and hash. Output is width-safe: fields never wrap, crop, or
+truncate, and the full 64-character hash is always printed. When no row exists
+it prints `leaktrace: no monitor counts recorded`. Rows contain no raw values,
+masked previews, arguments, paths, session IDs, or source labels. Database or
+configuration failures exit 2 with a safe message.
 
 ### `leaktrace scan`
 
@@ -244,6 +259,20 @@ memory and masking rules as `@trace_guard` and never calls Ollama.
   only as its masked preview. This lets a later tool call containing a copied
   or partial secret be blocked with lineage such as
   `TOOL_CALL tool:claude-code:Read:toolu_...`.
+- **Monitor mode is opt-in.** `agent-hook claude pre-tool-use --monitor` and
+  `mcp-guard --monitor` run the same argument, shell side-effect, and enabled
+  sensitive-read checks, but do not block. Instead, each would-be block is
+  counted locally by sanitized tool name, finding category, and finding hash.
+  Clean calls write nothing, and repeated identical findings in one call count
+  once. The finding hash is a domain-separated SHA-256 of safe finding fields;
+  no raw values, previews, arguments, paths, session IDs, or source labels are
+  stored. Counts have no TTL and stay until the local database is removed.
+  `leaktrace audit` prints them so a team can measure false positives before
+  enforcing. `--monitor` can be combined with `--block-sensitive-reads`; on
+  `mcp-guard` it can also be combined with `--mask-results`. All increments for
+  one call are written in one transaction; a failed write fails closed, commits
+  no partial counts, and does not let the call continue. Monitor mode does not
+  apply to post-tool-use hooks or result masking.
 
 ### Claude Code hooks
 
@@ -280,9 +309,12 @@ with exit 2. Add `--block-sensitive-reads` to block read-like tools (`Read`,
 `NotebookRead`, read-like MCP tools) and recognized shell readers (`cat .env`,
 `grep KEY .env`, `cp .env ...`, `source .env`, nested shells, substitutions,
 and input redirection) before they run. The block uses a safe
-`SENSITIVE_FILE_READ` finding with no path or content. Reading templates such
-as `.env.example`, `echo .env`, and non-sensitive files stays allowed; without
-the option local reads stay allowed.
+`SENSITIVE_FILE_READ` finding with no path or content. Reading templates such as `.env.example`, `echo .env`, and non-sensitive files stays allowed; without
+the option local reads stay allowed. Add `--monitor` with `pre-tool-use` to
+record would-be blocks (including read-gate and shell findings when enabled) in
+local monitor counts and exit 0 with empty output, so the tool call continues.
+`--monitor` is a usage error with `post-tool-use`. A failed count write still
+exits 2 and blocks the call.
 
 `post-tool-use` exits 0 after indexing; malformed input or guard failures exit
 1 as a non-blocking error because the tool already ran. Add `--mask-results`
@@ -329,6 +361,12 @@ Put `leaktrace mcp-guard --` in front of an MCP stdio server command:
   With it, client `tools/call` requests for read-like tools or recognized
   shell readers of sensitive local files block with a `-32001` safe error and
   never reach the server.
+- `--monitor` is opt-in and off by default; put it before `--`. With it,
+  would-be blocked `tools/call` requests are recorded in local monitor counts
+  and forwarded to the server unchanged; no `-32001` error is returned. It can
+  be combined with `--block-sensitive-reads` and `--mask-results`. Guard
+  resolution and count-write failures still fail closed with a generic
+  `-32603` error and do not forward the call.
 - `--mask-results` is opt-in and off by default; put it before `--`. With it,
   a server response's `result` or `error` payload is masked before forwarding;
   when a response matches a remembered tool call, provenance and access
@@ -373,8 +411,12 @@ masking is also opt-in, covers successful `PostToolUse` responses only, and
 cannot undo tool side effects or already-recorded transcript entries; on a
 mask-path failure it stops the turn with `continue:false`. Claude Code hooks
 need manual configuration and `leaktrace` on `PATH`; `mcp-guard` covers stdio
-MCP servers only, not HTTP/SSE transports or non-`tools/call` traffic, and
-rejects client batch arrays rather than inspecting them.
+MCP servers only, not HTTP/SSE transports or non-`tools/call` traffic. Monitor
+mode records would-be tool-call blocks only; it does not log clean calls or
+result-masking changes, has no timestamps or automatic reset, and counts local
+unkeyed hashes that can be correlated within the same database. Count-write
+failures fail closed, and the proxy still rejects client batch arrays rather
+than inspecting them.
 
 ## Optional local Ollama semantic layer
 
@@ -466,11 +508,14 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
 - **Zero-plaintext boundary.** SQLite tables, WAL/SHM sidecars, logs, warnings,
   errors, and CLI output contain no raw secret. The database stores SHA-256
   exact hashes, domain-separated SHA-256 n-gram hashes, and deliberate 8-character
-  previews (first 4 and last 4, or `****`). It is not encrypted and can be read
-  by the same user or anyone who obtains the file. Weak or guessable secrets
-  can be brute-forced offline from their hashes. TTL expiry (default 30 days),
-  `0700` state directories, and `0600` database files reduce exposure but do
-  not remove this risk.
+  previews (first 4 and last 4, or `****`). Monitor counts store only a
+  sanitized tool name, finding category, domain-separated finding hash, and
+  count. The database is not encrypted and can be read by the same user or
+  anyone who obtains the file. Weak or guessable secrets can be brute-forced
+  offline from their hashes. TTL expiry (default 30 days), `0700` state
+  directories, and `0600` database files reduce exposure but do not remove
+  this risk. Monitor counts have no TTL; delete the local database to reset
+  them.
 - **Local metadata.** File-access events store sensitive filenames and
   session/turn references, never file contents. They are metadata and never
   create findings by themselves.
@@ -509,7 +554,11 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   on pre-tool-use hooks and `mcp-guard` blocks read-like tools and recognized
   shell readers of sensitive local files before they run; it is lexical and
   does not resolve symlinks, execute commands, or cover arbitrary
-  interpreters. Hook fields are trusted for tool name, input, result, cwd, and
+  interpreters. Opt-in `--monitor` on pre-tool-use hooks and `mcp-guard` runs
+  the same checks but records would-be blocks as local counts and lets the
+  call continue; it is off by default, stores no raw values or previews, and
+  fails closed without partial counts if a count batch cannot be written.
+  `leaktrace audit` reads and prints those counts in a width-safe format only. Hook fields are trusted for tool name, input, result, cwd, and
   MCP provenance but never printed, and pre-tool-use errors fail closed. The MCP proxy supports stdio JSON-RPC `tools/call` only, keeps
   allowed call arguments briefly in process memory until the matching response
   arrives, and replaces results with a generic error if result observation or
@@ -547,7 +596,10 @@ query/path inspection (including Markdown-image and HTML-image exfiltration).
   separate fields can evade partial matching. Claude
   Code hooks need manual configuration and `leaktrace` on `PATH`; `mcp-guard`
   covers stdio MCP servers only, not HTTP/SSE transports or non-`tools/call`
-  traffic.
+  traffic. Monitor mode records would-be tool-call blocks only; it does not
+  log clean calls or result-masking changes, has no timestamps or automatic
+  reset, and its local unkeyed finding hashes can be correlated within the
+  same database.
 - **Resource bounds.** Decode depth/attempt budgets, URL-value budget,
   Base64 blob cap, env file size cap, Claude file size and file count caps,
   log size cap, 12,000-character semantic blocks, hook stdin cap (10,000,000

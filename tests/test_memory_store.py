@@ -19,6 +19,7 @@ from leaktrace.memory_store import (
 from leaktrace.models import (
     FileAccessEvidence,
     FileAccessRecord,
+    MonitorCount,
     OriginTrace,
     ProvenanceEntry,
     SecretType,
@@ -666,4 +667,133 @@ def test_zero_plaintext_in_database_wal_shm_and_reprs(tmp_path, clock):
         assert SECRET not in str(info.value)
     finally:
         keeper.close()
+        memory.close()
+
+
+# ------------------------------------------------------------ monitor counts
+
+def test_monitor_counts_increment_sort_persist_and_survive_expiry(tmp_path, clock):
+    db = tmp_path / "db.sqlite"
+    memory = ProvenanceMemory(db, ttl_days=1)
+    hash_a = "a" * 64
+    hash_b = "b" * 64
+    try:
+        first = memory.record_monitor_finding("Bash", "SHELL_EXFILTRATION", hash_b)
+        assert isinstance(first, MonitorCount)
+        assert first.model_dump() == {
+            "tool_name": "Bash",
+            "category": "SHELL_EXFILTRATION",
+            "finding_hash": hash_b,
+            "count": 1,
+        }
+        second = memory.record_monitor_finding(
+            "Bash", "SHELL_EXFILTRATION", hash_b, amount=4
+        )
+        assert second.count == 5
+        memory.record_monitor_finding("Read", "OPENAI_API_KEY", hash_a)
+        memory.record_monitor_finding("Bash", "OPENAI_API_KEY", hash_a)
+        rows = memory.list_monitor_counts()
+        assert [
+            (row.tool_name, row.category, row.finding_hash, row.count)
+            for row in rows
+        ] == [
+            ("Bash", "OPENAI_API_KEY", hash_a, 1),
+            ("Bash", "SHELL_EXFILTRATION", hash_b, 5),
+            ("Read", "OPENAI_API_KEY", hash_a, 1),
+        ]
+        assert memory.count() == 0
+        assert memory.list_file_access_events(include_expired=True) == []
+        clock.advance(days=5)
+        assert memory.purge_expired() == 0
+        assert memory.list_monitor_counts() == rows
+        memory.checkpoint()
+    finally:
+        memory.close()
+    reopened = ProvenanceMemory(db)
+    try:
+        assert reopened.list_monitor_counts() == rows
+    finally:
+        reopened.close()
+
+
+def test_monitor_counts_validate_inputs_without_echoing(tmp_path):
+    memory = ProvenanceMemory(tmp_path / "db.sqlite")
+    good_hash = "0" * 64
+    invalid = [
+        ("bad tool " + SECRET, "CATEGORY", good_hash, 1),
+        ("Bash", "bad/category " + SECRET, good_hash, 1),
+        ("Bash", "CATEGORY", "0" * 63, 1),
+        ("Bash", "CATEGORY", "G" * 64, 1),
+        ("Bash", "CATEGORY", good_hash, 0),
+        ("Bash", "CATEGORY", good_hash, -1),
+        ("Bash", "CATEGORY", good_hash, True),
+        ("Bash", "CATEGORY", good_hash, 1.5),
+    ]
+    try:
+        for tool_name, category, finding_hash, amount in invalid:
+            with pytest.raises(ValueError) as info:
+                memory.record_monitor_finding(
+                    tool_name, category, finding_hash, amount
+                )
+            text = str(info.value)
+            assert SECRET not in text
+            assert good_hash not in text
+        assert memory.list_monitor_counts() == []
+    finally:
+        memory.close()
+
+
+def test_monitor_batch_counts_and_atomic_rollback(tmp_path):
+    memory = ProvenanceMemory(tmp_path / "db.sqlite")
+    hash_a = "a" * 64
+    hash_b = "b" * 64
+    hash_c = "c" * 64
+    hash_d = "d" * 64
+    try:
+        rows = memory.record_monitor_findings(
+            "Bash", [("B_CAT", hash_b), ("A_CAT", hash_a)]
+        )
+        assert [
+            (row.tool_name, row.category, row.finding_hash, row.count)
+            for row in rows
+        ] == [
+            ("Bash", "A_CAT", hash_a, 1),
+            ("Bash", "B_CAT", hash_b, 1),
+        ]
+        incremented = memory.record_monitor_findings("Bash", [("A_CAT", hash_a)])
+        assert [(row.category, row.count) for row in incremented] == [("A_CAT", 2)]
+
+        # Invalid entries reject the whole batch before any write.
+        with pytest.raises(ValueError) as info:
+            memory.record_monitor_findings(
+                "Bash", [("C_CAT", hash_c), ("bad category", hash_d)]
+            )
+        assert hash_c not in str(info.value)
+        assert len(memory.list_monitor_counts()) == 2
+
+        # A database failure on a later write rolls back earlier writes.
+        conn = sqlite3.connect(memory.db_path)
+        try:
+            conn.execute(
+                """
+                CREATE TRIGGER fail_monitor_bad
+                BEFORE INSERT ON monitor_counts
+                WHEN NEW.category = 'BAD'
+                BEGIN
+                    SELECT RAISE(ABORT, 'boom');
+                END
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with pytest.raises(sqlite3.IntegrityError):
+            memory.record_monitor_findings(
+                "Bash", [("C_CAT", hash_c), ("BAD", hash_d)]
+            )
+        remaining = memory.list_monitor_counts()
+        assert len(remaining) == 2
+        assert all(row.category != "C_CAT" for row in remaining)
+        assert all(row.category != "BAD" for row in remaining)
+    finally:
         memory.close()

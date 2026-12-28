@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ from .forensics import (
     MAX_JSON_STRING_CHARS,
     MAX_VALUE_DEPTH,
     build_findings,
+    monitor_finding_hash,
     normalize_workspace_path,
     remediation_for,
     sanitize_file_access_path,
@@ -384,6 +386,26 @@ def _iter_path_values(arguments: Any) -> list[str]:
     return [value for _field, value in _iter_path_fields(arguments)]
 
 
+def _record_monitor_counts(
+    memory: ProvenanceMemory,
+    tool_name: str,
+    findings: list[ForensicFinding],
+) -> None:
+    pairs = sorted(
+        {
+            (
+                _safe_label(_plain(finding.secret_type), "finding"),
+                monitor_finding_hash(finding),
+            )
+            for finding in findings
+        }
+    )
+    try:
+        memory.record_monitor_findings(tool_name, pairs)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        raise LeakTraceError("Cannot record monitor counts") from None
+
+
 def _sensitive_read_finding(destination: str, path: str) -> ForensicFinding:
     finding = ForensicFinding(
         secret_type="SENSITIVE_FILE_READ",
@@ -546,10 +568,13 @@ class ToolGuard:
         *,
         session_id: str | None = None,
         block_sensitive_reads: bool = False,
+        monitor: bool = False,
     ) -> None:
-        """Block unsafe tool arguments, and optionally sensitive file reads."""
+        """Block unsafe tool arguments, or record them in monitor mode."""
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise ValueError("tool_name must be a non-empty string")
+        if not isinstance(monitor, bool):
+            raise ValueError("monitor must be a boolean")
         self._effective_session(session_id)
         resolved = self._ensure_resolved()
         safe_tool = _safe_label(tool_name, "tool")
@@ -610,6 +635,9 @@ class ToolGuard:
                     findings.append(_sensitive_read_finding(destination, path))
                     read_finding_count += 1
         if findings:
+            if monitor:
+                _record_monitor_counts(resolved.memory, safe_tool, findings)
+                return
             reason = (
                 _READ_BLOCKED_REASON
                 if read_finding_count and read_finding_count == len(findings)
@@ -865,6 +893,7 @@ def handle_claude_hook(
     guard: ToolGuard | None = None,
     mask_results: bool = False,
     block_sensitive_reads: bool = False,
+    monitor: bool = False,
 ) -> dict[str, Any] | None:
     """Handle one Claude Code pre- or post-tool-use hook payload."""
     if event not in _HOOK_EVENTS:
@@ -873,6 +902,8 @@ def handle_claude_hook(
         raise ValueError("mask_results is valid only for post-tool-use")
     if block_sensitive_reads and event != "pre-tool-use":
         raise ValueError("block_sensitive_reads is valid only for pre-tool-use")
+    if monitor and event != "pre-tool-use":
+        raise ValueError("monitor is valid only for pre-tool-use")
     if mask_results:
         return _handle_post_mask(raw, guard)
     parsed = parse_claude_hook_input(raw, event)
@@ -885,6 +916,7 @@ def handle_claude_hook(
                 parsed.tool_input,
                 session_id=parsed.session_id,
                 block_sensitive_reads=block_sensitive_reads,
+                monitor=monitor,
             )
         else:
             active_guard.observe_tool_result(

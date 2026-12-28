@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +16,7 @@ from leaktrace.forensics import (
     attach_file_access,
     build_findings,
     env_origin_file_path,
+    monitor_finding_hash,
     normalize_workspace_path,
     offset_to_position,
     remediation_for,
@@ -565,3 +569,43 @@ def test_semantic_findings_for_text_blank_text_probes_availability():
     assert findings == []
     assert status.used is True
     assert healthy.calls == [SEMANTIC_PROBE_TEXT]
+
+
+def test_monitor_finding_hash_is_stable_domain_separated_and_safe():
+    finding = ForensicFinding(
+        secret_type="OPENAI_API_KEY",
+        masked_value=MASKED,
+        detector="regex",
+        confidence=0.99,
+        destination_file="tool:claude-code:Bash",
+        destination_line=1,
+        destination_column=1,
+        match_kind=MatchKind.UNMATCHED,
+        origins=[],
+        remediation=[],
+        context='tool:arguments["command"]',
+    )
+    digest = monitor_finding_hash(finding)
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    payload = json.dumps(
+        ["OPENAI_API_KEY", MASKED, "regex", "unmatched"],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    expected = hashlib.sha256(("lt-monitor-v1:" + payload).encode("utf-8")).hexdigest()
+    assert digest == expected
+    assert digest == monitor_finding_hash(finding.model_copy(deep=True))
+    assert KEY not in digest and MASKED not in digest
+    variants = [
+        finding.model_copy(update={"secret_type": "GITHUB_TOKEN"}),
+        finding.model_copy(
+            update={"masked_value": OTHER_KEY[:4] + "****" + OTHER_KEY[-4:]}
+        ),
+        finding.model_copy(update={"detector": "memory"}),
+        finding.model_copy(update={"match_kind": MatchKind.PARTIAL}),
+    ]
+    assert all(monitor_finding_hash(item) != digest for item in variants)
+    other_tool = finding.model_copy(
+        update={"destination_file": "tool:mcp:WebFetch", "context": "tool:arguments[url]"}
+    )
+    assert monitor_finding_hash(other_tool) == digest
