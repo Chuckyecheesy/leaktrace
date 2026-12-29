@@ -417,3 +417,74 @@ def test_shell_guard_limits_fail_closed():
         unsafe, _sensitive_read = shell_command_risks(command)
         assert unsafe is True
     assert time.monotonic() - started < 5.0
+
+
+def test_shell_guard_public_api_remains_available():
+    import leaktrace.shell_guard as shell_guard
+
+    for name in (
+        "is_shell_tool",
+        "is_shell_command_field",
+        "shell_command_risks",
+        "shell_command_unsafe",
+        "shell_command_reads_sensitive_file",
+        "shell_exfiltration_finding",
+    ):
+        assert callable(getattr(shell_guard, name))
+
+
+def test_shell_guard_shared_quoting_helpers():
+    from leaktrace.shell_guard.parsing import (
+        _consume_double_quote_escape,
+        _read_ansi_c_quoted,
+        _skip_quoted_slice,
+        _tokenize_shell,
+    )
+
+    assert _read_ansi_c_quoted("$'\\x2eenv'", 0) == (".env", 10)
+    assert _read_ansi_c_quoted("$'unterminated", 0) is None
+    assert _consume_double_quote_escape('\\"', 0) == ('"', 2)
+    assert _consume_double_quote_escape("\\\n", 0) == ("", 2)
+    assert _consume_double_quote_escape("\\q", 0) is None
+    assert _skip_quoted_slice("'a\\'b' x", 0) == 4
+    assert _skip_quoted_slice('"a\\"b" x', 0) == 6
+    assert [str(token) for token in _tokenize_shell("$'.env' 'x'")] == [
+        ".env",
+        "x",
+    ]
+
+
+def test_shell_guard_shared_glob_helpers():
+    from leaktrace.shell_guard.paths import (
+        _find_pattern_may_match,
+        _glob_matches_candidate,
+        _glob_pattern_matches_sensitive,
+        _shell_glob_matches_tainted,
+    )
+
+    assert _glob_matches_candidate(".env", ".ENV", ignore_case=True)
+    assert not _glob_matches_candidate("*.env", ".env", dot_guard=True)
+    assert _glob_matches_candidate("a/.env", "x/a/.env", name_only=True)
+    assert _glob_pattern_matches_sensitive("prod-*.pem")
+    assert _shell_glob_matches_tainted("/tmp/leak-*", {"/tmp/leak-a"})
+    assert _find_pattern_may_match("*.pem", {"/tmp/leak.pem"}, False)
+    assert not _find_pattern_may_match("leak-*", {".leak-a"}, False)
+
+
+def test_shell_guard_taint_state_helpers():
+    from leaktrace.shell_guard.state import _ShellState
+
+    state = _ShellState()
+    child = _ShellState()
+    child.tainted_files.add(".env")
+    child.mark_sensitive_read()
+    state.merge_tainted_files(child)
+    assert ".env" in state.tainted_files
+    assert state.sensitive_read[0] is False
+    state.merge_child(child)
+    assert state.sensitive_read[0] is True
+    state.set_variable("token", "value", tainted=True)
+    assert state.variables["token"] == "value"
+    assert "token" in state.tainted_variables
+    state.set_variable("token", "next", tainted=False)
+    assert "token" not in state.tainted_variables
