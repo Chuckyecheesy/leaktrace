@@ -645,6 +645,9 @@ Python 3.13 for every push and pull request (`.github/workflows/ci.yml`).
 `.cursor/rules/leaktrace.mdc` point to it. Use only synthetic secrets in tests
 and never read the real `~/.claude` or real `.env` files.
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution process, and
+[SECURITY.md](SECURITY.md) to report a vulnerability.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

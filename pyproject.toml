@@ -29,6 +29,11 @@ dependencies = [
   "typer>=0.12",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Chuckyecheesy/leaktrace"
+Repository = "https://github.com/Chuckyecheesy/leaktrace"
+Issues = "https://github.com/Chuckyecheesy/leaktrace/issues"
+
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
