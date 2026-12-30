@@ -1,5 +1,9 @@
 # leaktrace
 
+[![CI](https://github.com/Chuckyecheesy/leaktrace/actions/workflows/ci.yml/badge.svg)](https://github.com/Chuckyecheesy/leaktrace/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+
 Local-first Stateful AI Guardrail and Leak Forensics tool in Python 3.11+.
 
 leaktrace fingerprints secrets entering AI calls, records where they existed
@@ -645,8 +649,9 @@ Python 3.13 for every push and pull request (`.github/workflows/ci.yml`).
 `.cursor/rules/leaktrace.mdc` point to it. Use only synthetic secrets in tests
 and never read the real `~/.claude` or real `.env` files.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution process, and
-[SECURITY.md](SECURITY.md) to report a vulnerability.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution process,
+[SECURITY.md](SECURITY.md) to report a vulnerability, and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations.
 
 ## License
 
